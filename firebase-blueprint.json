@@ -1,0 +1,290 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Cuenta privada de usuario registrado en AutoSubastas (PII aislada; solo accesible por el propietario o un administrador).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "city": { "type": "string", "maxLength": 80 },
+        "province": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["user"] },
+        "accountType": { "type": "string", "enum": ["standard", "pro"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "suspendedReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "accountType", "status", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Perfil público sin datos personales sensibles (visible en fichas de subasta).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "city": { "type": "string", "maxLength": 80 },
+        "verified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "verified", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Registro de administradores autorizados; solo gestionado por administradores existentes o el propietario inicial verificado.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "Auction": {
+      "title": "Auction",
+      "description": "Anuncio y estado público de una subasta de vehículo (sin precio de reserva ni datos privados del vendedor).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 3, "maxLength": 140, "pattern": "^[a-z0-9\\-]+$" },
+        "title": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "make": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "year": { "type": "integer" },
+        "mileageKm": { "type": "integer" },
+        "category": { "type": "string", "enum": ["clasico", "deportivo", "coleccion", "segunda_mano", "todoterreno", "moto"] },
+        "fuel": { "type": "string", "maxLength": 40 },
+        "transmission": { "type": "string", "maxLength": 40 },
+        "powerHp": { "type": "integer" },
+        "exteriorColor": { "type": "string", "maxLength": 40 },
+        "location": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "province": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "description": { "type": "string", "minLength": 20, "maxLength": 4000 },
+        "highlights": { "type": "array" },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "galleryImages": { "type": "array" },
+        "sellerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "startingPrice": { "type": "number" },
+        "minIncrement": { "type": "number" },
+        "currentBid": { "type": "number" },
+        "bidCount": { "type": "integer" },
+        "highestBidderId": { "type": "string", "maxLength": 128 },
+        "highestBidderName": { "type": "string", "maxLength": 80 },
+        "lastBidId": { "type": "string", "maxLength": 128 },
+        "hasReserve": { "type": "boolean" },
+        "reserveMet": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending_review", "active", "ended_sold", "ended_no_sale", "rejected", "cancelled"] },
+        "featured": { "type": "boolean" },
+        "promoted": { "type": "boolean" },
+        "cancelReason": { "type": "string", "maxLength": 500 },
+        "startsAt": { "type": "string", "format": "date-time" },
+        "endsAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "slug", "title", "make", "model", "year", "mileageKm", "category",
+        "fuel", "transmission", "powerHp", "exteriorColor", "location", "province",
+        "description", "highlights", "coverImage", "galleryImages", "sellerId", "sellerName",
+        "startingPrice", "minIncrement", "currentBid", "bidCount", "highestBidderId",
+        "highestBidderName", "lastBidId", "hasReserve", "reserveMet", "status",
+        "featured", "promoted", "startsAt", "endsAt", "createdAt", "updatedAt"
+      ]
+    },
+    "AuctionPrivateDetails": {
+      "title": "AuctionPrivateDetails",
+      "description": "Información privada de la subasta (precio de reserva confidencial, bastidor, teléfono y notas de moderación). Solo visible para el vendedor y administradores.",
+      "type": "object",
+      "properties": {
+        "auctionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reservePrice": { "type": "number" },
+        "vin": { "type": "string", "maxLength": 32 },
+        "registrationPlate": { "type": "string", "maxLength": 20 },
+        "sellerPhone": { "type": "string", "maxLength": 30 },
+        "sellerEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "moderationNotes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["auctionId", "sellerId", "reservePrice", "sellerEmail", "createdAt", "updatedAt"]
+    },
+    "Bid": {
+      "title": "Bid",
+      "description": "Registro inmutable de una puja vinculada atómicamente a la subasta.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auctionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bidderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bidderName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "amount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "auctionId", "bidderId", "bidderName", "amount", "createdAt"]
+    },
+    "UserBidIndex": {
+      "title": "UserBidIndex",
+      "description": "Índice de pujas por usuario para el panel Mi cuenta.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auctionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auctionSlug": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "auctionTitle": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "amount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "auctionId", "auctionSlug", "auctionTitle", "coverImage", "amount", "createdAt"]
+    },
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "Subasta seguida por un usuario registrado.",
+      "type": "object",
+      "properties": {
+        "auctionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auctionSlug": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "auctionTitle": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["auctionId", "userId", "auctionSlug", "auctionTitle", "coverImage", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Notificación interna para el usuario (puja superada, aprobación, cierre).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["outbid", "bid_placed", "auction_approved", "auction_rejected", "auction_cancelled", "system"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "auctionId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "type", "title", "message", "read", "createdAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Reglas generales de la plataforma y módulos económicos futuros (desactivados inicialmente).",
+      "type": "object",
+      "properties": {
+        "platformName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "requireAdminApproval": { "type": "boolean" },
+        "defaultAuctionDurationDays": { "type": "integer" },
+        "antiSnipingWindowSeconds": { "type": "integer" },
+        "antiSnipingExtensionSeconds": { "type": "integer" },
+        "minBidIncrementEur": { "type": "number" },
+        "commissionsEnabled": { "type": "boolean" },
+        "buyerCommissionEur": { "type": "number" },
+        "sellerCommissionEur": { "type": "number" },
+        "featuredListingsEnabled": { "type": "boolean" },
+        "promotedListingsEnabled": { "type": "boolean" },
+        "proAccountsEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": [
+        "platformName", "requireAdminApproval", "defaultAuctionDurationDays",
+        "antiSnipingWindowSeconds", "antiSnipingExtensionSeconds", "minBidIncrementEur",
+        "commissionsEnabled", "buyerCommissionEur", "sellerCommissionEur",
+        "featuredListingsEnabled", "promotedListingsEnabled", "proAccountsEnabled",
+        "updatedAt", "updatedBy"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Registro histórico inmutable de operaciones de usuarios y administración.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "maxLength": 80 },
+        "actorRole": { "type": "string", "enum": ["user", "admin"] },
+        "action": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "targetType": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "actorName", "actorRole", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "AuctionMedia": {
+      "title": "AuctionMedia",
+      "description": "Almacenamiento de imagen comprimida temporal mientras no esté habilitado Cloud Storage (<= 400KB por imagen).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dataUrl": { "type": "string", "minLength": 30, "maxLength": 450000 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/webp", "image/png"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "dataUrl", "mimeType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Datos privados de la cuenta de usuario y estado de suspensión."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Datos públicos no sensibles de vendedores y pujadores."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Registro de administradores gestionado únicamente por administradores."
+    },
+    "/auctions/{auctionId}": {
+      "schema": { "$ref": "#/entities/Auction" },
+      "description": "Catálogo y estado en directo de las subastas de vehículos."
+    },
+    "/auctions/{auctionId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/AuctionPrivateDetails" },
+      "description": "Información privada de cada vehículo (precio de reserva, bastidor, contacto)."
+    },
+    "/auctions/{auctionId}/bids/{bidId}": {
+      "schema": { "$ref": "#/entities/Bid" },
+      "description": "Historial inmutable de pujas de cada subasta."
+    },
+    "/userBids/{userBidId}": {
+      "schema": { "$ref": "#/entities/UserBidIndex" },
+      "description": "Índice de pujas de cada usuario para consulta directa."
+    },
+    "/users/{userId}/watchlist/{auctionId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "Subastas seguidas por el usuario."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Notificaciones privadas de actividad del usuario."
+    },
+    "/platformSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Reglas globales y configuración de comisiones futuras."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Registro histórico inmutable de operaciones."
+    },
+    "/auctionMedia/{mediaId}": {
+      "schema": { "$ref": "#/entities/AuctionMedia" },
+      "description": "Fotografías subidas por usuarios (adaptador compatible con migración a Firebase Storage)."
+    }
+  }
+}

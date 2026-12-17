@@ -1,0 +1,631 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pilar 1: Red de seguridad global por defecto (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVAS Y HELPERS GLOBALES ====================
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string
+        && slug.size() >= 3
+        && slug.size() <= 140
+        && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    // Arranque seguro del primer administrador mediante correo verificado del propietario
+    // más registros explícitos en /admins/{uid} (nunca asignable desde el cliente).
+    function isAdmin() {
+      return isVerifiedUser()
+        && (
+          request.auth.token.email == 'stuntmanparts@gmail.com'
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    function isActiveUserAccount() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    // ==================== VALIDADORES DE ENTIDADES ====================
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'accountType', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'phone', 'city', 'province',
+          'role', 'accountType', 'status', 'suspendedReason', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80
+        && isValidOptionalString(data, 'photoURL', 500)
+        && isValidOptionalString(data, 'phone', 30)
+        && isValidOptionalString(data, 'city', 80)
+        && isValidOptionalString(data, 'province', 80)
+        && isValidOptionalString(data, 'suspendedReason', 300)
+        && data.role == 'user'
+        && data.accountType in ['standard', 'pro']
+        && data.status in ['active', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'verified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'city', 'verified', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80
+        && isValidOptionalString(data, 'photoURL', 500)
+        && isValidOptionalString(data, 'city', 80)
+        && data.verified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidId(data.grantedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuction(data, auctionId) {
+      return data.keys().hasAll([
+          'id', 'slug', 'title', 'make', 'model', 'year', 'mileageKm', 'category',
+          'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
+          'description', 'highlights', 'coverImage', 'galleryImages', 'sellerId', 'sellerName',
+          'startingPrice', 'minIncrement', 'currentBid', 'bidCount', 'highestBidderId',
+          'highestBidderName', 'lastBidId', 'hasReserve', 'reserveMet', 'status',
+          'featured', 'promoted', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'slug', 'title', 'make', 'model', 'year', 'mileageKm', 'category',
+          'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
+          'description', 'highlights', 'coverImage', 'galleryImages', 'sellerId', 'sellerName',
+          'startingPrice', 'minIncrement', 'currentBid', 'bidCount', 'highestBidderId',
+          'highestBidderName', 'lastBidId', 'hasReserve', 'reserveMet', 'status',
+          'featured', 'promoted', 'cancelReason', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == auctionId
+        && isValidSlug(data.slug)
+        && data.title is string && data.title.size() >= 5 && data.title.size() <= 120
+        && data.make is string && data.make.size() >= 2 && data.make.size() <= 50
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 60
+        && data.year is int && data.year >= 1900 && data.year <= 2030
+        && data.mileageKm is int && data.mileageKm >= 0 && data.mileageKm <= 2500000
+        && data.category in ['clasico', 'deportivo', 'coleccion', 'segunda_mano', 'todoterreno', 'moto']
+        && data.fuel is string && data.fuel.size() >= 2 && data.fuel.size() <= 40
+        && data.transmission is string && data.transmission.size() >= 2 && data.transmission.size() <= 40
+        && data.powerHp is int && data.powerHp >= 1 && data.powerHp <= 3000
+        && data.exteriorColor is string && data.exteriorColor.size() >= 2 && data.exteriorColor.size() <= 40
+        && data.location is string && data.location.size() >= 2 && data.location.size() <= 80
+        && data.province is string && data.province.size() >= 2 && data.province.size() <= 60
+        && data.description is string && data.description.size() >= 20 && data.description.size() <= 4000
+        && data.highlights is list && data.highlights.size() <= 12
+        && (data.highlights.size() == 0 || (data.highlights[0] is string && data.highlights[0].size() <= 160))
+        && data.coverImage is string && data.coverImage.size() >= 1 && data.coverImage.size() <= 1000
+        && data.coverImage.matches('^(https://|/src/assets/images/|media://).*')
+        && data.galleryImages is list && data.galleryImages.size() <= 12
+        && (data.galleryImages.size() == 0 || (data.galleryImages[0] is string && data.galleryImages[0].size() <= 1000 && data.galleryImages[0].matches('^(https://|/src/assets/images/|media://).*')))
+        && isValidId(data.sellerId)
+        && data.sellerName is string && data.sellerName.size() >= 2 && data.sellerName.size() <= 80
+        && data.startingPrice is number && data.startingPrice >= 100 && data.startingPrice <= 20000000
+        && data.minIncrement is number && data.minIncrement >= 50 && data.minIncrement <= 50000
+        && data.currentBid is number && data.currentBid >= 0 && data.currentBid <= 50000000
+        && data.bidCount is int && data.bidCount >= 0
+        && data.highestBidderId is string && data.highestBidderId.size() <= 128
+        && data.highestBidderName is string && data.highestBidderName.size() <= 80
+        && data.lastBidId is string && data.lastBidId.size() <= 128
+        && data.hasReserve is bool
+        && data.reserveMet is bool
+        && data.status in ['pending_review', 'active', 'ended_sold', 'ended_no_sale', 'rejected', 'cancelled']
+        && data.featured is bool
+        && data.promoted is bool
+        && isValidOptionalString(data, 'cancelReason', 500)
+        && data.startsAt is timestamp
+        && data.endsAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuctionPrivateDetails(data, auctionId) {
+      return data.keys().hasAll(['auctionId', 'sellerId', 'reservePrice', 'sellerEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'auctionId', 'sellerId', 'reservePrice', 'vin', 'registrationPlate',
+          'sellerPhone', 'sellerEmail', 'moderationNotes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.auctionId)
+        && data.auctionId == auctionId
+        && isValidId(data.sellerId)
+        && data.reservePrice is number && data.reservePrice >= 0 && data.reservePrice <= 50000000
+        && isValidOptionalString(data, 'vin', 32)
+        && isValidOptionalString(data, 'registrationPlate', 20)
+        && isValidOptionalString(data, 'sellerPhone', 30)
+        && data.sellerEmail is string && data.sellerEmail.size() >= 3 && data.sellerEmail.size() <= 160
+        && isValidOptionalString(data, 'moderationNotes', 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBid(data, auctionId, bidId) {
+      return data.keys().hasAll(['id', 'auctionId', 'bidderId', 'bidderName', 'amount', 'createdAt'])
+        && data.keys().hasOnly(['id', 'auctionId', 'bidderId', 'bidderName', 'amount', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == bidId
+        && isValidId(data.auctionId)
+        && data.auctionId == auctionId
+        && isValidId(data.bidderId)
+        && data.bidderId == request.auth.uid
+        && data.bidderName is string && data.bidderName.size() >= 2 && data.bidderName.size() <= 80
+        && data.amount is number && data.amount >= 100 && data.amount <= 50000000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserBidIndex(data, userBidId) {
+      return data.keys().hasAll(['id', 'userId', 'auctionId', 'auctionSlug', 'auctionTitle', 'coverImage', 'amount', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'auctionId', 'auctionSlug', 'auctionTitle', 'coverImage', 'amount', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == userBidId
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.auctionId)
+        && isValidSlug(data.auctionSlug)
+        && data.auctionTitle is string && data.auctionTitle.size() >= 5 && data.auctionTitle.size() <= 120
+        && data.coverImage is string && data.coverImage.size() >= 1 && data.coverImage.size() <= 1000
+        && data.amount is number && data.amount >= 100 && data.amount <= 50000000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWatchlistItem(data, userId, auctionId) {
+      return data.keys().hasAll(['auctionId', 'userId', 'auctionSlug', 'auctionTitle', 'coverImage', 'createdAt'])
+        && data.keys().hasOnly(['auctionId', 'userId', 'auctionSlug', 'auctionTitle', 'coverImage', 'createdAt'])
+        && isValidId(data.auctionId)
+        && data.auctionId == auctionId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isValidSlug(data.auctionSlug)
+        && data.auctionTitle is string && data.auctionTitle.size() >= 5 && data.auctionTitle.size() <= 120
+        && data.coverImage is string && data.coverImage.size() >= 1 && data.coverImage.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data, userId, notificationId) {
+      return data.keys().hasAll(['id', 'userId', 'type', 'title', 'message', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'type', 'title', 'message', 'auctionId', 'read', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == notificationId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.type in ['outbid', 'bid_placed', 'auction_approved', 'auction_rejected', 'auction_cancelled', 'system']
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 2 && data.message.size() <= 500
+        && isValidOptionalString(data, 'auctionId', 128)
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformSettings(data) {
+      return data.keys().hasAll([
+          'platformName', 'requireAdminApproval', 'defaultAuctionDurationDays',
+          'antiSnipingWindowSeconds', 'antiSnipingExtensionSeconds', 'minBidIncrementEur',
+          'commissionsEnabled', 'buyerCommissionEur', 'sellerCommissionEur',
+          'featuredListingsEnabled', 'promotedListingsEnabled', 'proAccountsEnabled',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'platformName', 'requireAdminApproval', 'defaultAuctionDurationDays',
+          'antiSnipingWindowSeconds', 'antiSnipingExtensionSeconds', 'minBidIncrementEur',
+          'commissionsEnabled', 'buyerCommissionEur', 'sellerCommissionEur',
+          'featuredListingsEnabled', 'promotedListingsEnabled', 'proAccountsEnabled',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.platformName is string && data.platformName.size() >= 2 && data.platformName.size() <= 60
+        && data.requireAdminApproval is bool
+        && data.defaultAuctionDurationDays is int && data.defaultAuctionDurationDays >= 1 && data.defaultAuctionDurationDays <= 30
+        && data.antiSnipingWindowSeconds is int && data.antiSnipingWindowSeconds >= 0 && data.antiSnipingWindowSeconds <= 600
+        && data.antiSnipingExtensionSeconds is int && data.antiSnipingExtensionSeconds >= 0 && data.antiSnipingExtensionSeconds <= 600
+        && data.minBidIncrementEur is number && data.minBidIncrementEur >= 50 && data.minBidIncrementEur <= 10000
+        && data.commissionsEnabled is bool
+        && data.buyerCommissionEur is number && data.buyerCommissionEur >= 0 && data.buyerCommissionEur <= 5000
+        && data.sellerCommissionEur is number && data.sellerCommissionEur >= 0 && data.sellerCommissionEur <= 5000
+        && data.featuredListingsEnabled is bool
+        && data.promotedListingsEnabled is bool
+        && data.proAccountsEnabled is bool
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'actorId', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == logId
+        && isValidId(data.actorId)
+        && data.actorId == request.auth.uid
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80
+        && data.actorRole in ['user', 'admin']
+        && (data.actorRole == 'user' || isAdmin())
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 60
+        && data.targetType is string && data.targetType.size() >= 2 && data.targetType.size() <= 40
+        && isValidId(data.targetId)
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuctionMedia(data, mediaId) {
+      return data.keys().hasAll(['id', 'ownerId', 'dataUrl', 'mimeType', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'dataUrl', 'mimeType', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == mediaId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.dataUrl is string && data.dataUrl.size() >= 30 && data.dataUrl.size() <= 450000
+        && data.dataUrl.matches('^data:image/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$')
+        && data.mimeType in ['image/jpeg', 'image/webp', 'image/png']
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== REGLAS POR COLECCIÓN ====================
+
+    // 1. Cuentas de usuario privadas (PII aislada)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      // Registro inicial: rol SIEMPRE 'user', estado 'active', cuenta 'standard'
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().role == 'user'
+        && incoming().accountType == 'standard'
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Actualización dividida por acciones: el usuario jamás puede modificar role, status ni accountType
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'suspendedReason', 'accountType', 'updatedAt']))
+          ||
+          (isOwner(userId)
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'phone', 'city', 'province', 'updatedAt']))
+        );
+
+      allow delete: if false;
+
+      // Subcolección: Subastas seguidas
+      match /watchlist/{auctionId} {
+        allow get: if isValidId(userId) && isValidId(auctionId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(auctionId)
+          && isOwner(userId)
+          && isValidWatchlistItem(incoming(), userId, auctionId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/auctions/$(auctionId));
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(auctionId) && (isOwner(userId) || isAdmin());
+        allow update: if false;
+      }
+
+      // Subcolección: Notificaciones del usuario
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(notificationId)
+          && isValidNotification(incoming(), userId, notificationId)
+          && incoming().read == false
+          && incoming().createdAt == request.time
+          && (
+            isAdmin()
+            || (isOwner(userId) && incoming().type == 'bid_placed')
+            || (incoming().type == 'outbid'
+                && 'auctionId' in incoming()
+                && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid)
+          );
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(notificationId)
+          && isOwner(userId)
+          && isValidNotification(incoming(), userId, notificationId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(notificationId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // 2. Perfiles públicos (sin correo ni teléfono)
+    match /publicProfiles/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().verified == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'updatedAt']))
+          || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'city', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // 3. Registro de administradores (inaccesible para auto-escritura)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(userId)
+        && isValidAdminRecord(incoming(), userId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid;
+    }
+
+    // 4. Subastas de vehículos
+    match /auctions/{auctionId} {
+      allow get: if isValidId(auctionId) && (
+        existing().status in ['active', 'ended_sold', 'ended_no_sale']
+        || (isSignedIn() && existing().sellerId == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if existing().status in ['active', 'ended_sold', 'ended_no_sale']
+        || (isSignedIn() && existing().sellerId == request.auth.uid)
+        || isAdmin();
+
+      // Publicación: usuario activo crea como pending_review; admin puede publicar lotes de muestra
+      allow create: if isVerifiedUser()
+        && isValidId(auctionId)
+        && isValidAuction(incoming(), auctionId)
+        && incoming().currentBid == 0
+        && incoming().bidCount == 0
+        && incoming().highestBidderId == ''
+        && incoming().highestBidderName == ''
+        && incoming().lastBidId == ''
+        && incoming().reserveMet == false
+        && incoming().featured == false
+        && incoming().promoted == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().endsAt > request.time
+        && (
+          (isAdmin()
+            && incoming().sellerId in [request.auth.uid, 'house_autosubastas']
+            && incoming().status in ['pending_review', 'active'])
+          ||
+          (isActiveUserAccount()
+            && incoming().sellerId == request.auth.uid
+            && incoming().status == 'pending_review')
+        );
+
+      // Actualización basada en acciones + bloqueo de estados terminales
+      allow update: if isVerifiedUser()
+        && isValidId(auctionId)
+        && isValidAuction(incoming(), auctionId)
+        && incoming().id == existing().id
+        && incoming().sellerId == existing().sellerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Acción 1 (Admin): moderación, cancelación justificada, destacados, reserva cumplida
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'startsAt', 'endsAt', 'featured', 'promoted', 'reserveMet', 'cancelReason', 'updatedAt'
+          ]))
+          ||
+          // Acción 2 (Puja atómica): usuario verificado y activo, no vendedor, subasta activa y en plazo
+          (existing().status == 'active'
+            && request.time < existing().endsAt
+            && request.auth.uid != existing().sellerId
+            && isActiveUserAccount()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'currentBid', 'bidCount', 'highestBidderId', 'highestBidderName', 'lastBidId', 'endsAt', 'updatedAt'
+            ])
+            && incoming().highestBidderId == request.auth.uid
+            && incoming().bidCount == existing().bidCount + 1
+            && incoming().currentBid >= (existing().currentBid == 0 ? existing().startingPrice : existing().currentBid + existing().minIncrement)
+            && incoming().endsAt >= existing().endsAt
+            && incoming().endsAt <= existing().endsAt + duration.value(180, 's')
+            && isValidId(incoming().lastBidId)
+            && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId)))
+          ||
+          // Acción 3 (Finalización automática validada por reloj del servidor)
+          (existing().status == 'active'
+            && request.time >= existing().endsAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().status == ((existing().bidCount > 0 && (!existing().hasReserve || existing().reserveMet)) ? 'ended_sold' : 'ended_no_sale'))
+          ||
+          // Acción 4 (Vendedor mientras está pendiente de revisión)
+          (existing().status == 'pending_review'
+            && existing().sellerId == request.auth.uid
+            && isActiveUserAccount()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'highlights', 'location', 'province', 'startingPrice', 'minIncrement', 'hasReserve', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if false;
+
+      // Subcolección privada: precio de reserva confidencial, bastidor y teléfono (SOLO vendedor o admin)
+      match /private/{docId} {
+        allow get: if isValidId(auctionId) && docId == 'details'
+          && (isAdmin() || (isSignedIn() && existing().sellerId == request.auth.uid));
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(auctionId)
+          && docId == 'details'
+          && isValidAuctionPrivateDetails(incoming(), auctionId)
+          && (
+            (isAdmin() && incoming().sellerId in [request.auth.uid, 'house_autosubastas'])
+            || incoming().sellerId == request.auth.uid
+          )
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/auctions/$(auctionId));
+        allow update: if isVerifiedUser()
+          && isValidId(auctionId)
+          && docId == 'details'
+          && isValidAuctionPrivateDetails(incoming(), auctionId)
+          && incoming().auctionId == existing().auctionId
+          && incoming().sellerId == existing().sellerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['moderationNotes', 'reservePrice', 'updatedAt']))
+            || (existing().sellerId == request.auth.uid
+                && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'pending_review'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['reservePrice', 'vin', 'registrationPlate', 'sellerPhone', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Subcolección: Pujas inmutables
+      match /bids/{bidId} {
+        allow get: if isValidId(auctionId) && isValidId(bidId)
+          && (
+            get(/databases/$(database)/documents/auctions/$(auctionId)).data.status in ['active', 'ended_sold', 'ended_no_sale']
+            || (isSignedIn() && get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId == request.auth.uid)
+            || isAdmin()
+          );
+        allow list: if isValidId(auctionId)
+          && (
+            get(/databases/$(database)/documents/auctions/$(auctionId)).data.status in ['active', 'ended_sold', 'ended_no_sale']
+            || (isSignedIn() && get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId == request.auth.uid)
+            || isAdmin()
+          );
+        allow create: if isVerifiedUser()
+          && isValidId(auctionId)
+          && isValidId(bidId)
+          && isValidBid(incoming(), auctionId, bidId)
+          && incoming().createdAt == request.time
+          && isActiveUserAccount()
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.lastBidId == bidId
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.currentBid == incoming().amount
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.highestBidderId == request.auth.uid;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    // 5. Índice de pujas por usuario ("Mis pujas")
+    match /userBids/{userBidId} {
+      allow get: if isValidId(userBidId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(userBidId)
+        && isValidUserBidIndex(incoming(), userBidId)
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 6. Configuración global de la plataforma y módulos económicos futuros
+    match /platformSettings/{settingId} {
+      allow get: if settingId == 'config';
+      allow list: if false;
+      allow create: if isAdmin()
+        && settingId == 'config'
+        && isValidPlatformSettings(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && settingId == 'config'
+        && isValidPlatformSettings(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 7. Registro histórico inmutable de auditoría
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && (existing().actorId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().actorId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidAuditLog(incoming(), logId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 8. Media comprimida temporal para fotos subidas por usuarios
+    match /auctionMedia/{mediaId} {
+      allow get: if isValidId(mediaId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(mediaId)
+        && isValidAuctionMedia(incoming(), mediaId)
+        && incoming().createdAt == request.time
+        && isActiveUserAccount();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(mediaId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}
