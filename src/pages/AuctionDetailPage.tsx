@@ -404,6 +404,9 @@ export const AuctionDetailPage: React.FC = () => {
           <VehicleConditionCompactLabels
             itvStatus={auction.itvStatus}
             mechanicalStatus={auction.mechanicalStatus}
+            drivableStatus={auction.drivableStatus}
+            pickupCondition={auction.pickupCondition}
+            compact
           />
         </div>
       </header>

@@ -91,11 +91,13 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
           </span>
         </p>
 
-        {/* Etiquetas visibles e independientes de ITV y Estado mecánico */}
+        {/* Etiquetas visibles e independientes de ITV, Estado mecánico, Desplazamiento y Recogida */}
         <div className="mt-3">
           <VehicleConditionCompactLabels
             itvStatus={auction.itvStatus}
             mechanicalStatus={auction.mechanicalStatus}
+            drivableStatus={auction.drivableStatus}
+            pickupCondition={auction.pickupCondition}
             compact
           />
         </div>

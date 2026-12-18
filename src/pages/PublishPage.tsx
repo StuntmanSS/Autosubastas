@@ -1408,6 +1408,9 @@ export const PublishPage: React.FC = () => {
                 <VehicleConditionCompactLabels
                   itvStatus={itvStatus}
                   mechanicalStatus={mechanicalStatus}
+                  drivableStatus={drivableStatus}
+                  pickupCondition={pickupCondition}
+                  compact
                 />
               </div>
 

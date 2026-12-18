@@ -18,6 +18,7 @@ import {
   MECHANICAL_STATUS_SHORT_LABELS,
   PICKUP_CONDITION_LABELS,
   formatDateTimeEs,
+  getVehicleTransportSummary,
   resolveDrivableStatus,
   resolveEngineStartStatus,
   resolveItvStatus,
@@ -27,8 +28,10 @@ import {
 import {
   SELLER_DECLARATION_TEXT,
   type Auction,
+  type DrivableStatus,
   type ItvStatus,
   type MechanicalStatus,
+  type PickupCondition,
 } from '../types/models';
 
 function getItvTone(status: ItvStatus): { box: string; icon: React.ReactNode } {
@@ -81,28 +84,66 @@ function getMechanicalTone(status: MechanicalStatus): { box: string; icon: React
   }
 }
 
+function getDrivableTone(status: DrivableStatus): { box: string; icon: React.ReactNode } {
+  switch (status) {
+    case 'se_desplaza':
+      return {
+        box: 'border-[#BBF7D0] bg-[#F0FDF4] text-[#166534]',
+        icon: <Car className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+      };
+    case 'no_se_desplaza':
+      return {
+        box: 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]',
+        icon: <Truck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+      };
+    default:
+      return {
+        box: 'border-[#DCE3EC] bg-[#F4F6F9] text-[#475569]',
+        icon: <HelpCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+      };
+  }
+}
+
 /**
- * Etiquetas claras e independientes de ITV y Estado Mecánico para tarjetas y encabezados.
- * Nunca oculta esta información en la descripción.
+ * Etiquetas claras e independientes de ITV, Estado Mecánico, Desplazamiento y Recogida/Transporte
+ * para tarjetas, encabezados, cuenta de usuario y moderación.
+ * La necesidad de transporte se basa EXCLUSIVAMENTE en `drivableStatus` (jamás en la ITV).
  */
 export const VehicleConditionCompactLabels: React.FC<{
   itvStatus?: ItvStatus;
   mechanicalStatus?: MechanicalStatus;
+  drivableStatus?: DrivableStatus;
+  pickupCondition?: PickupCondition;
+  showTransport?: boolean;
   compact?: boolean;
-}> = ({ itvStatus, mechanicalStatus, compact = false }) => {
+}> = ({
+  itvStatus,
+  mechanicalStatus,
+  drivableStatus,
+  pickupCondition,
+  showTransport = true,
+  compact = false,
+}) => {
   const itv = resolveItvStatus(itvStatus);
   const mech = resolveMechanicalStatus(mechanicalStatus);
   const itvTone = getItvTone(itv);
   const mechTone = getMechanicalTone(mech);
 
+  const transport = getVehicleTransportSummary({ drivableStatus, pickupCondition });
+  const drivableTone = getDrivableTone(transport.drivableStatus);
+
   return (
-    <div className="flex flex-wrap items-center gap-1.5" aria-label="Estado de ITV y mecánica">
+    <div
+      className="flex flex-wrap items-center gap-1.5"
+      aria-label="Estado de ITV, mecánica, desplazamiento y transporte"
+    >
       <span
         className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold leading-tight ${itvTone.box}`}
       >
         {itvTone.icon}
         <span>{ITV_STATUS_LABELS[itv]}</span>
       </span>
+
       <span
         className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold leading-tight ${mechTone.box}`}
       >
@@ -111,13 +152,36 @@ export const VehicleConditionCompactLabels: React.FC<{
           {compact ? MECHANICAL_STATUS_SHORT_LABELS[mech] : MECHANICAL_STATUS_LABELS[mech]}
         </span>
       </span>
+
+      {showTransport && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold leading-tight ${drivableTone.box}`}
+        >
+          {drivableTone.icon}
+          <span>
+            {transport.requiresTransport
+              ? transport.drivableCompactLabel
+              : compact
+                ? transport.drivableCompactLabel
+                : transport.drivableFullLabel}
+          </span>
+        </span>
+      )}
+
+      {showTransport && (
+        <span className="inline-flex items-center gap-1 rounded-md border border-[#DCE3EC] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-semibold leading-tight text-[#1E293B]">
+          <Truck className="h-3.5 w-3.5 shrink-0 text-[#475569]" aria-hidden="true" />
+          <span>{compact ? transport.pickupCompactLabel : transport.pickupFullLabel}</span>
+        </span>
+      )}
     </div>
   );
 };
 
 /**
- * Bloque público estructurado y visible con el estado completo del vehículo,
- * condiciones de recogida/transporte, observaciones y declaración del vendedor.
+ * Bloque público estructurado y visible (móvil y escritorio) con las 5 condiciones
+ * claramente diferenciadas: 1. ITV, 2. Estado mecánico, 3. Arranque del motor,
+ * 4. Capacidad de desplazamiento y 5. Recogida y transporte.
  */
 export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction }) => {
   const itv = resolveItvStatus(auction.itvStatus);
@@ -128,6 +192,10 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
 
   const itvTone = getItvTone(itv);
   const mechTone = getMechanicalTone(mech);
+  const transport = getVehicleTransportSummary({
+    drivableStatus: drivable,
+    pickupCondition: pickup,
+  });
 
   return (
     <section className="rounded-xl bg-white border border-[#DCE3EC] p-6 space-y-5">
@@ -140,14 +208,20 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
             Información declarada por el vendedor e inmutable desde el envío a revisión.
           </p>
         </div>
-        <VehicleConditionCompactLabels itvStatus={itv} mechanicalStatus={mech} />
+        <VehicleConditionCompactLabels
+          itvStatus={itv}
+          mechanicalStatus={mech}
+          drivableStatus={drivable}
+          pickupCondition={pickup}
+          compact
+        />
       </div>
 
-      {/* Separación clara entre ITV y Estado mecánico como atributos independientes */}
+      {/* 1. ITV y 2. Estado mecánico claramente diferenciados */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className={`rounded-lg border p-3.5 ${itvTone.box}`}>
           <span className="block text-[11px] font-semibold uppercase tracking-wide opacity-80">
-            Situación de ITV
+            1. ITV
           </span>
           <div className="mt-1 flex items-center gap-2 text-sm font-semibold">
             {itvTone.icon}
@@ -157,7 +231,7 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
 
         <div className={`rounded-lg border p-3.5 ${mechTone.box}`}>
           <span className="block text-[11px] font-semibold uppercase tracking-wide opacity-80">
-            Estado mecánico declarado
+            2. Estado mecánico
           </span>
           <div className="mt-1 flex items-center gap-2 text-sm font-semibold">
             {mechTone.icon}
@@ -166,12 +240,12 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
         </div>
       </div>
 
-      {/* Arranque, desplazamiento y recogida */}
+      {/* 3. Arranque del motor, 4. Capacidad de desplazamiento y 5. Recogida y transporte (visibles también en móvil) */}
       <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1 border-t border-[#EDF1F7] text-sm">
         <div className="pt-3">
           <dt className="flex items-center gap-1.5 text-xs font-medium text-[#64748B]">
             <Power className="h-3.5 w-3.5 text-[#0F1E36]" aria-hidden="true" />
-            <span>Arranque del motor</span>
+            <span>3. Arranque del motor</span>
           </dt>
           <dd className="mt-1 font-semibold text-[#1E293B]">{ENGINE_START_LABELS[engine]}</dd>
         </div>
@@ -179,15 +253,25 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
         <div className="pt-3">
           <dt className="flex items-center gap-1.5 text-xs font-medium text-[#64748B]">
             <Car className="h-3.5 w-3.5 text-[#0F1E36]" aria-hidden="true" />
-            <span>Capacidad de desplazamiento</span>
+            <span>4. Capacidad de desplazamiento</span>
           </dt>
-          <dd className="mt-1 font-semibold text-[#1E293B]">{DRIVABLE_STATUS_LABELS[drivable]}</dd>
+          <dd className="mt-1 space-y-1.5">
+            <span className="block font-semibold text-[#1E293B]">
+              {DRIVABLE_STATUS_LABELS[drivable]}
+            </span>
+            {transport.requiresTransport && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-semibold text-[#991B1B]">
+                <Truck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>REQUIERE TRANSPORTE</span>
+              </span>
+            )}
+          </dd>
         </div>
 
         <div className="pt-3">
           <dt className="flex items-center gap-1.5 text-xs font-medium text-[#64748B]">
             <Truck className="h-3.5 w-3.5 text-[#0F1E36]" aria-hidden="true" />
-            <span>Recogida y transporte</span>
+            <span>5. Recogida y transporte</span>
           </dt>
           <dd className="mt-1 font-semibold text-[#1E293B]">{PICKUP_CONDITION_LABELS[pickup]}</dd>
         </div>

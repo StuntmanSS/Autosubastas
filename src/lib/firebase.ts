@@ -1,31 +1,75 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import defaultProdFirebaseConfig from '../../firebase-applet-config.json';
-import { resolveFirebaseRuntimeSelection, type FirebaseEnvSource } from './firebaseEnv';
+import {
+  FirebaseEnvironmentConfigError,
+  tryResolveFirebaseRuntimeSelection,
+  type FirebaseEnvSource,
+} from './firebaseEnv';
 
-const resolvedRuntime = resolveFirebaseRuntimeSelection(
+const resolution = tryResolveFirebaseRuntimeSelection(
   import.meta.env as unknown as FirebaseEnvSource,
   defaultProdFirebaseConfig
 );
 
-const app = initializeApp(resolvedRuntime.config);
+/**
+ * Si el entorno de desarrollo carece de credenciales Firebase Spark de desarrollo
+ * (o coincide con producción), Firebase NO se inicializa y se expone este error
+ * para detener la aplicación de forma segura con un aviso claro en pantalla.
+ */
+export const FIREBASE_INIT_ERROR: FirebaseEnvironmentConfigError | null = resolution.ok
+  ? null
+  : resolution.error;
 
-// CRITICAL: Usar explícitamente firestoreDatabaseId del proyecto seleccionado.
-// Firebase Storage NO se inicializa porque actualmente requiere plan de pago Blaze.
-export const db =
-  resolvedRuntime.config.firestoreDatabaseId &&
-  resolvedRuntime.config.firestoreDatabaseId !== '(default)'
-    ? getFirestore(app, resolvedRuntime.config.firestoreDatabaseId)
-    : getFirestore(app);
-export const auth = getAuth(app);
+function createBlockedFirebaseProxy<T extends object>(error: FirebaseEnvironmentConfigError): T {
+  return new Proxy({} as T, {
+    get() {
+      throw error;
+    },
+    apply() {
+      throw error;
+    },
+  });
+}
 
-export const FIREBASE_RUNTIME_CONFIG = {
-  projectId: resolvedRuntime.config.projectId,
-  firestoreDatabaseId: resolvedRuntime.config.firestoreDatabaseId || '(default)',
-  environment: resolvedRuntime.environment,
-  isDedicatedDevProject: resolvedRuntime.isDedicatedDevProject,
-} as const;
+let dbInstance: Firestore;
+let authInstance: Auth;
+
+if (resolution.ok) {
+  const { config } = resolution.runtime;
+  const app = initializeApp(config);
+
+  // CRITICAL: Usar explícitamente firestoreDatabaseId del proyecto seleccionado.
+  // Firebase Storage NO se inicializa porque actualmente requiere plan de pago Blaze.
+  dbInstance =
+    config.firestoreDatabaseId && config.firestoreDatabaseId !== '(default)'
+      ? getFirestore(app, config.firestoreDatabaseId)
+      : getFirestore(app);
+  authInstance = getAuth(app);
+} else {
+  dbInstance = createBlockedFirebaseProxy<Firestore>(resolution.error);
+  authInstance = createBlockedFirebaseProxy<Auth>(resolution.error);
+}
+
+export const db: Firestore = dbInstance;
+export const auth: Auth = authInstance;
+
+export const FIREBASE_RUNTIME_CONFIG = resolution.ok
+  ? ({
+      projectId: resolution.runtime.config.projectId,
+      firestoreDatabaseId: resolution.runtime.config.firestoreDatabaseId || '(default)',
+      environment: resolution.runtime.environment,
+      isDedicatedDevProject: resolution.runtime.isDedicatedDevProject,
+      blockedByConfigError: false,
+    } as const)
+  : ({
+      projectId: '',
+      firestoreDatabaseId: '',
+      environment: 'development',
+      isDedicatedDevProject: false,
+      blockedByConfigError: true,
+    } as const);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
@@ -63,16 +107,17 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const currentUser = FIREBASE_INIT_ERROR ? null : auth.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -85,6 +130,7 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<void> {
+  if (FIREBASE_INIT_ERROR) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -94,4 +140,6 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-void testConnection();
+if (!FIREBASE_INIT_ERROR) {
+  void testConnection();
+}

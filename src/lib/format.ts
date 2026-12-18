@@ -69,10 +69,22 @@ export const DRIVABLE_STATUS_LABELS: Record<DrivableStatus, string> = {
   no_comprobado: 'No comprobado',
 };
 
+export const DRIVABLE_STATUS_SHORT_LABELS: Record<DrivableStatus, string> = {
+  se_desplaza: 'Se desplaza',
+  no_se_desplaza: 'REQUIERE TRANSPORTE',
+  no_comprobado: 'Desplazamiento no comprobado',
+};
+
 export const PICKUP_CONDITION_LABELS: Record<PickupCondition, string> = {
   comprador: 'Recogida y transporte a cargo del comprador',
   entrega_vendedor: 'Posibilidad de entrega por parte del vendedor',
   acordar: 'Transporte a acordar con el vendedor',
+};
+
+export const PICKUP_CONDITION_SHORT_LABELS: Record<PickupCondition, string> = {
+  comprador: 'Recogida: comprador',
+  entrega_vendedor: 'Entrega por vendedor',
+  acordar: 'Transporte a acordar',
 };
 
 export function resolveItvStatus(value?: ItvStatus | null): ItvStatus {
@@ -98,6 +110,34 @@ export function resolveDrivableStatus(value?: DrivableStatus | null): DrivableSt
 export function resolvePickupCondition(value?: PickupCondition | null): PickupCondition {
   if (value && value in PICKUP_CONDITION_LABELS) return value;
   return 'comprador';
+}
+
+export interface VehicleTransportSummary {
+  drivableStatus: DrivableStatus;
+  pickupCondition: PickupCondition;
+  /** True EXCLUSIVAMENTE cuando drivableStatus === 'no_se_desplaza'. Jamás se deduce por ITV ni por no_comprobado. */
+  requiresTransport: boolean;
+  drivableCompactLabel: string;
+  drivableFullLabel: string;
+  pickupCompactLabel: string;
+  pickupFullLabel: string;
+}
+
+export function getVehicleTransportSummary(input: {
+  drivableStatus?: DrivableStatus | null;
+  pickupCondition?: PickupCondition | null;
+}): VehicleTransportSummary {
+  const drivableStatus = resolveDrivableStatus(input.drivableStatus);
+  const pickupCondition = resolvePickupCondition(input.pickupCondition);
+  return {
+    drivableStatus,
+    pickupCondition,
+    requiresTransport: drivableStatus === 'no_se_desplaza',
+    drivableCompactLabel: DRIVABLE_STATUS_SHORT_LABELS[drivableStatus],
+    drivableFullLabel: DRIVABLE_STATUS_LABELS[drivableStatus],
+    pickupCompactLabel: PICKUP_CONDITION_SHORT_LABELS[pickupCondition],
+    pickupFullLabel: PICKUP_CONDITION_LABELS[pickupCondition],
+  };
 }
 
 export function isAuctionEffectivelyEnded(

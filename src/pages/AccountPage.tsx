@@ -13,10 +13,14 @@ import { VehicleConditionCompactLabels } from '../components/VehicleConditionBad
 import { VehicleImage } from '../components/VehicleImage';
 import { useAuth } from '../context/AuthContext';
 import {
+  DRIVABLE_STATUS_LABELS,
+  PICKUP_CONDITION_LABELS,
   STATUS_LABELS,
   formatCurrencyEur,
   formatDateTimeEs,
   getEffectiveStatusLabel,
+  resolveDrivableStatus,
+  resolvePickupCondition,
 } from '../lib/format';
 import {
   loadUserDashboardData,
@@ -372,8 +376,21 @@ export const AccountPage: React.FC = () => {
                         <VehicleConditionCompactLabels
                           itvStatus={lot.itvStatus}
                           mechanicalStatus={lot.mechanicalStatus}
+                          drivableStatus={lot.drivableStatus}
+                          pickupCondition={lot.pickupCondition}
                           compact
                         />
+
+                        <p className="text-xs text-[#475569]">
+                          Desplazamiento:{' '}
+                          <strong className="text-[#1E293B]">
+                            {DRIVABLE_STATUS_LABELS[resolveDrivableStatus(lot.drivableStatus)]}
+                          </strong>{' '}
+                          · Recogida:{' '}
+                          <strong className="text-[#1E293B]">
+                            {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                          </strong>
+                        </p>
 
                         {lot.cancelReason && (
                           <p className="text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md px-2.5 py-1.5">

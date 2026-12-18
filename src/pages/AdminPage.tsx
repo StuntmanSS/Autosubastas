@@ -509,6 +509,9 @@ export const AdminPage: React.FC = () => {
                           <VehicleConditionCompactLabels
                             itvStatus={lot.itvStatus}
                             mechanicalStatus={lot.mechanicalStatus}
+                            drivableStatus={lot.drivableStatus}
+                            pickupCondition={lot.pickupCondition}
+                            compact
                           />
 
                           <p className="text-xs text-[#475569]">
@@ -640,8 +643,21 @@ export const AdminPage: React.FC = () => {
                           <VehicleConditionCompactLabels
                             itvStatus={lot.itvStatus}
                             mechanicalStatus={lot.mechanicalStatus}
+                            drivableStatus={lot.drivableStatus}
+                            pickupCondition={lot.pickupCondition}
                             compact
                           />
+
+                          <p className="text-xs text-[#475569]">
+                            Desplazamiento:{' '}
+                            <strong className="text-[#1E293B]">
+                              {DRIVABLE_STATUS_LABELS[resolveDrivableStatus(lot.drivableStatus)]}
+                            </strong>{' '}
+                            · Recogida:{' '}
+                            <strong className="text-[#1E293B]">
+                              {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                            </strong>
+                          </p>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -757,6 +773,23 @@ export const AdminPage: React.FC = () => {
                         >
                           {lot.title}
                         </Link>
+                        <VehicleConditionCompactLabels
+                          itvStatus={lot.itvStatus}
+                          mechanicalStatus={lot.mechanicalStatus}
+                          drivableStatus={lot.drivableStatus}
+                          pickupCondition={lot.pickupCondition}
+                          compact
+                        />
+                        <p className="text-xs text-[#475569]">
+                          Desplazamiento:{' '}
+                          <strong className="text-[#1E293B]">
+                            {DRIVABLE_STATUS_LABELS[resolveDrivableStatus(lot.drivableStatus)]}
+                          </strong>{' '}
+                          · Recogida:{' '}
+                          <strong className="text-[#1E293B]">
+                            {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                          </strong>
+                        </p>
                         {lot.cancelReason && (
                           <p className="text-xs text-[#991B1B]">Motivo: {lot.cancelReason}</p>
                         )}
