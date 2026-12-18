@@ -4,7 +4,6 @@ import { ArrowRight, Clock, MapPin, Search, SlidersHorizontal } from 'lucide-rea
 import { AuctionCard } from '../components/AuctionCard';
 import { VehicleConditionCompactLabels } from '../components/VehicleConditionBadges';
 import { VehicleImage } from '../components/VehicleImage';
-import { useAuth } from '../context/AuthContext';
 import { SHOWCASE_AUCTIONS } from '../data/showcaseCatalog';
 import {
   CATEGORY_LABELS,
@@ -15,7 +14,10 @@ import {
   getCountdown,
   toDate,
 } from '../lib/format';
-import { listPublicAuctions, seedInitialShowcaseCatalog } from '../services/auctionService';
+import {
+  isDemoCatalogEnvironmentEnabled,
+  listPublicAuctions,
+} from '../services/auctionService';
 import type { Auction, ItvStatus, MechanicalStatus, VehicleCategory } from '../types/models';
 
 type SortOption = 'ending_soon' | 'newest' | 'highest_bid' | 'lowest_bid';
@@ -31,12 +33,10 @@ const ALL_CATEGORIES: Array<{ value: 'all' | VehicleCategory; label: string }> =
 ];
 
 export const HomePage: React.FC = () => {
-  const { firebaseUser, userAccount, isAdmin } = useAuth();
   const [auctions, setAuctions] = useState<Auction[]>([]);
   const [usingPreviewFallback, setUsingPreviewFallback] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [seeding, setSeeding] = useState(false);
-  const [seedMessage, setSeedMessage] = useState<string | null>(null);
+  const isDevDemoAllowed = isDemoCatalogEnvironmentEnabled();
 
   const [category, setCategory] = useState<'all' | VehicleCategory>('all');
   const [itvFilter, setItvFilter] = useState<'all' | ItvStatus>('all');
@@ -52,14 +52,34 @@ export const HomePage: React.FC = () => {
       if (live.length > 0) {
         setAuctions(live);
         setUsingPreviewFallback(false);
-      } else {
-        setAuctions(SHOWCASE_AUCTIONS.map((s) => s.auction));
+      } else if (isDevDemoAllowed) {
+        setAuctions(
+          SHOWCASE_AUCTIONS.map((s) => ({
+            ...s.auction,
+            isShowcasePreview: true,
+            isDemo: true,
+          }))
+        );
         setUsingPreviewFallback(true);
+      } else {
+        setAuctions([]);
+        setUsingPreviewFallback(false);
       }
     } catch (err) {
       console.error('Error cargando catálogo:', err);
-      setAuctions(SHOWCASE_AUCTIONS.map((s) => s.auction));
-      setUsingPreviewFallback(true);
+      if (isDevDemoAllowed) {
+        setAuctions(
+          SHOWCASE_AUCTIONS.map((s) => ({
+            ...s.auction,
+            isShowcasePreview: true,
+            isDemo: true,
+          }))
+        );
+        setUsingPreviewFallback(true);
+      } else {
+        setAuctions([]);
+        setUsingPreviewFallback(false);
+      }
     } finally {
       setLoading(false);
     }
@@ -73,28 +93,6 @@ export const HomePage: React.FC = () => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
-
-  const handleSeedCatalog = async () => {
-    if (!firebaseUser || !isAdmin) return;
-    setSeeding(true);
-    setSeedMessage(null);
-    try {
-      const created = await seedInitialShowcaseCatalog(
-        firebaseUser,
-        userAccount?.displayName || firebaseUser.displayName || 'Administrador'
-      );
-      setSeedMessage(
-        created > 0
-          ? `Se han activado ${created} subastas reales en Firestore.`
-          : 'El catálogo ya está activo en Firestore.'
-      );
-      await loadCatalog();
-    } catch (err) {
-      setSeedMessage(err instanceof Error ? err.message : 'No se pudo inicializar el catálogo.');
-    } finally {
-      setSeeding(false);
-    }
-  };
 
   const activeAuctions = useMemo(
     () =>
@@ -160,38 +158,22 @@ export const HomePage: React.FC = () => {
 
   return (
     <main className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-6 sm:py-9 space-y-12">
-      {/* Aviso discreto cuando el catálogo todavía muestra ejemplos locales */}
-      {usingPreviewFallback && (
+      {/* Aviso explícito SOLO en entorno de desarrollo cuando no hay anuncios reales */}
+      {usingPreviewFallback && isDevDemoAllowed && (
         <div className="rounded-xl bg-[#0F1E36] text-white px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="text-xs sm:text-sm text-[#E2E8F0] leading-relaxed">
-            <strong className="text-white">Catálogo de muestra activo:</strong> todavía no hay
-            vehículos publicados en la base de datos. Publica el primer vehículo real o carga los
-            lotes de prueba desde administración.
+            <strong className="text-white">Catálogo de demostración (solo desarrollo):</strong>{' '}
+            estos vehículos ficticios son solo referencia visual en local, no admiten pujas ni
+            notificaciones reales y nunca se publican en producción.
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <Link
               to="/publicar"
               className="rounded-lg bg-[#C2410C] px-4 py-2 text-xs font-semibold text-white hover:bg-[#9A3412] transition-colors min-h-[38px] inline-flex items-center"
             >
-              Publicar vehículo
+              Publicar vehículo real
             </Link>
-            {isAdmin && (
-              <button
-                type="button"
-                disabled={seeding}
-                onClick={() => void handleSeedCatalog()}
-                className="rounded-lg border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20 disabled:opacity-60 transition-colors min-h-[38px]"
-              >
-                {seeding ? 'Activando...' : 'Cargar lotes de prueba'}
-              </button>
-            )}
           </div>
-        </div>
-      )}
-
-      {seedMessage && (
-        <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-3 text-xs font-medium text-[#166534]">
-          {seedMessage}
         </div>
       )}
 

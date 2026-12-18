@@ -164,8 +164,22 @@ export interface Auction {
   endsAt: Timestamp | Date;
   createdAt: Timestamp | Date | null;
   updatedAt: Timestamp | Date | null;
-  /** Solo en memoria cuando el catálogo muestra lotes locales de muestra antes del primer seed */
+  /** Solo en memoria cuando el entorno de desarrollo muestra lotes locales de muestra */
   isShowcasePreview?: boolean;
+  /** Marcador explícito de vehículo de demostración aislado en /demoAuctions (solo desarrollo) */
+  isDemo?: boolean;
+}
+
+export function isDemoAuction(
+  auction: Pick<Auction, 'isShowcasePreview' | 'isDemo' | 'sellerId'> | null | undefined
+): boolean {
+  if (!auction) return false;
+  return Boolean(
+    auction.isShowcasePreview ||
+      auction.isDemo ||
+      auction.sellerId === 'house_autosubastas' ||
+      auction.sellerId === 'demo_catalog_dev'
+  );
 }
 
 /**
@@ -284,6 +298,7 @@ export interface PlatformSettings {
   featuredListingsEnabled: boolean;
   promotedListingsEnabled: boolean;
   proAccountsEnabled: boolean;
+  demoModeEnabled?: boolean;
   lastAuditLogId?: string;
   updatedAt: Timestamp | null;
   updatedBy: string;
@@ -314,4 +329,5 @@ export const DEFAULT_PLATFORM_SETTINGS: Omit<PlatformSettings, 'updatedAt' | 'up
   featuredListingsEnabled: false,
   promotedListingsEnabled: false,
   proAccountsEnabled: false,
+  demoModeEnabled: false,
 };

@@ -30,6 +30,7 @@ import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   DEFAULT_PLATFORM_SETTINGS,
   VALIDATION_LIMITS,
+  isDemoAuction,
   type AccountStatus,
   type AccountType,
   type AdminRecord,
@@ -231,11 +232,15 @@ export async function listPublicAuctions(maxResults = 30): Promise<Auction[]> {
   }
 }
 
+export function isDemoCatalogEnvironmentEnabled(): boolean {
+  return Boolean(import.meta.env.DEV || import.meta.env.MODE === 'test');
+}
+
 export async function findAuctionBySlugOrId(slugOrId: string): Promise<Auction | null> {
   const clean = slugOrId.trim();
   if (!clean) return null;
 
-  // 1. Intento directo por ID de documento
+  // 1. Intento directo por ID de documento en subastas reales
   if (VALIDATION_LIMITS.ID_PATTERN.test(clean)) {
     try {
       const direct = await getDoc(doc(db, 'auctions', clean));
@@ -245,7 +250,7 @@ export async function findAuctionBySlugOrId(slugOrId: string): Promise<Auction |
     }
   }
 
-  // 2. Búsqueda por slug público (URL compartible)
+  // 2. Búsqueda por slug público (URL compartible) en subastas reales
   try {
     const q = query(
       collection(db, 'auctions'),
@@ -261,11 +266,17 @@ export async function findAuctionBySlugOrId(slugOrId: string): Promise<Auction |
     console.warn('Error buscando subasta por slug:', error);
   }
 
-  // 3. Fallback a lote de demostración local si aún no se ha cargado el catálogo inicial
-  const preview = SHOWCASE_AUCTIONS.find(
-    (s) => s.auction.id === clean || s.auction.slug === clean
-  );
-  return preview ? preview.auction : null;
+  // 3. Catálogo de demostración estrictamente limitado a entorno de desarrollo o pruebas
+  if (isDemoCatalogEnvironmentEnabled()) {
+    const preview = SHOWCASE_AUCTIONS.find(
+      (s) => s.auction.id === clean || s.auction.slug === clean
+    );
+    if (preview) {
+      return { ...preview.auction, isShowcasePreview: true, isDemo: true };
+    }
+  }
+
+  return null;
 }
 
 export function subscribeToAuction(
@@ -372,6 +383,9 @@ export async function placeAtomicBid(params: {
       }
       const auction = auctionSnap.data() as Auction;
 
+      if (isDemoAuction(auction)) {
+        throw new Error('Los vehículos de demostración no admiten pujas reales.');
+      }
       if (auction.status !== 'active') {
         throw new Error('Esta subasta ya no acepta pujas.');
       }
@@ -1217,8 +1231,8 @@ export async function toggleWatchlist(
   auction: Auction,
   currentlyFollowing: boolean
 ): Promise<boolean> {
-  if (auction.isShowcasePreview) {
-    throw new Error('Activa primero el catálogo en vivo desde el panel de administración para seguir subastas en tiempo real.');
+  if (isDemoAuction(auction)) {
+    throw new Error('Los vehículos de demostración no admiten seguimiento ni notificaciones reales.');
   }
   const ref = doc(db, 'users', userId, 'watchlist', auction.id);
   const path = `users/${userId}/watchlist/${auction.id}`;
@@ -1389,7 +1403,7 @@ export async function moderateAuction(params: {
     });
   }
 
-  if (auction.sellerId && auction.sellerId !== 'house_autosubastas') {
+  if (auction.sellerId && !isDemoAuction(auction)) {
     const ntfId = generateSafeId('ntf');
     const typeMap = {
       approve: 'auction_approved',
@@ -1632,152 +1646,85 @@ export async function savePlatformSettings(
 }
 
 /**
- * Acción explícita de administrador (ejecutada bajo demanda) para inicializar
- * los lotes de demostración reales y la configuración base en Firestore,
- * generando un registro de auditoría atómico obligatorio por cada operación.
+ * Acción restringida EXCLUSIVAMENTE a entornos de desarrollo/pruebas y al propietario.
+ * Nunca escribe vehículos ficticios en la colección real /auctions ni crea pujas o
+ * notificaciones reales: los almacena aislados en /demoAuctions únicamente cuando
+ * platformSettings/config.demoModeEnabled == true en Firestore.
  */
-export async function seedInitialShowcaseCatalog(adminUser: User, adminName: string): Promise<number> {
+export async function seedInitialShowcaseCatalog(adminUser: User, _adminName: string): Promise<number> {
+  if (!isDemoCatalogEnvironmentEnabled()) {
+    throw new Error(
+      'La carga del catálogo ficticio de demostración está bloqueada en producción.'
+    );
+  }
+  if (!isOwnerAdminUser(adminUser)) {
+    throw new Error(
+      'Solo el administrador propietario puede gestionar el catálogo de demostración en desarrollo.'
+    );
+  }
+
+  const settingsSnap = await getDoc(doc(db, 'platformSettings', 'config'));
+  const demoModeEnabled =
+    settingsSnap.exists() && settingsSnap.data()?.demoModeEnabled === true;
+
+  if (!demoModeEnabled) {
+    throw new Error(
+      'Firestore bloquea el catálogo de demostración salvo que platformSettings/config.demoModeEnabled esté activo en entorno de pruebas.'
+    );
+  }
+
   let count = 0;
 
   for (const item of SHOWCASE_AUCTIONS) {
-    const existing = await getDoc(doc(db, 'auctions', item.auction.id));
+    const demoRef = doc(db, 'demoAuctions', item.auction.id);
+    const existing = await getDoc(demoRef);
     if (existing.exists()) continue;
 
     const now = Date.now();
     const startsAt = Timestamp.fromDate(new Date(now));
     const durationMs = Math.max(12 * 3600 * 1000, toDate(item.auction.endsAt).getTime() - now);
     const endsAt = Timestamp.fromDate(new Date(now + durationMs));
-    const logId = `log_sub_${item.auction.id}`;
-
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'auctions', item.auction.id), {
-      id: item.auction.id,
-      slug: item.auction.slug,
-      title: item.auction.title,
-      make: item.auction.make,
-      model: item.auction.model,
-      year: item.auction.year,
-      mileageKm: item.auction.mileageKm,
-      category: item.auction.category,
-      fuel: item.auction.fuel,
-      transmission: item.auction.transmission,
-      powerHp: item.auction.powerHp,
-      exteriorColor: item.auction.exteriorColor,
-      location: item.auction.location,
-      province: item.auction.province,
-      description: item.auction.description,
-      highlights: item.auction.highlights,
-      coverImage: item.auction.coverImage,
-      galleryImages: item.auction.galleryImages,
-      youtubeVideoId: item.auction.youtubeVideoId || '',
-      itvStatus: item.auction.itvStatus,
-      mechanicalStatus: item.auction.mechanicalStatus,
-      engineStartStatus: item.auction.engineStartStatus,
-      drivableStatus: item.auction.drivableStatus,
-      pickupCondition: item.auction.pickupCondition,
-      conditionNotes: item.auction.conditionNotes || '',
-      sellerDeclarationAccepted: true,
-      sellerDeclarationUserId: adminUser.uid,
-      sellerDeclarationAt: serverTimestamp(),
-      version: 1,
-      previousVersionId: '',
-      sellerId: 'house_autosubastas',
-      sellerName: item.auction.sellerName,
-      startingPrice: item.auction.startingPrice,
-      minIncrement: item.auction.minIncrement,
-      currentBid: 0,
-      bidCount: 0,
-      highestBidderId: '',
-      highestBidderName: '',
-      lastBidId: '',
-      hasReserve: item.auction.hasReserve,
-      reserveMet: false,
-      status: 'active',
-      featured: false,
-      promoted: false,
-      startsAt,
-      endsAt,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(doc(db, 'auctions', item.auction.id, 'private', 'details'), {
-      auctionId: item.auction.id,
-      sellerId: 'house_autosubastas',
-      reservePrice: item.privateDetails.reservePrice,
-      vin: item.privateDetails.vin,
-      registrationPlate: item.privateDetails.registrationPlate,
-      sellerPhone: item.privateDetails.sellerPhone,
-      sellerEmail: item.privateDetails.sellerEmail,
-      moderationNotes: 'Lote inicial verificado para puesta en marcha.',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(
-      doc(db, 'auctions', item.auction.id, 'snapshots', 'approved'),
-      buildSnapshotPayloadFromAuction(
-        {
-          ...item.auction,
-          sellerId: 'house_autosubastas',
-          sellerDeclarationAccepted: true,
-          sellerDeclarationUserId: adminUser.uid,
-          version: 1,
-          previousVersionId: '',
-        },
-        adminUser.uid,
-        adminName
-      )
-    );
-
-    batch.set(doc(db, 'auditLogs', logId), {
-      id: logId,
-      actorId: adminUser.uid,
-      actorName: adminName,
-      actorRole: 'admin',
-      action: 'auction_submitted',
-      targetType: 'auction',
-      targetId: item.auction.id,
-      summary: `Lote inicial publicado en catálogo: "${item.auction.title}".`,
-      createdAt: serverTimestamp(),
-    });
 
     try {
-      await batch.commit();
-      count++;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `auctions/${item.auction.id}`);
-    }
-  }
-
-  // Configuración inicial (solo el administrador propietario puede crear /platformSettings/config)
-  if (isOwnerAdminUser(adminUser)) {
-    const settingsSnap = await getDoc(doc(db, 'platformSettings', 'config'));
-    if (!settingsSnap.exists()) {
-      const cfgLogId = generateSafeId('log_cfg');
-      const cfgBatch = writeBatch(db);
-      cfgBatch.set(doc(db, 'platformSettings', 'config'), {
-        ...DEFAULT_PLATFORM_SETTINGS,
-        lastAuditLogId: cfgLogId,
-        updatedBy: adminUser.uid,
+      await setDoc(demoRef, {
+        id: item.auction.id,
+        slug: item.auction.slug,
+        title: item.auction.title,
+        make: item.auction.make,
+        model: item.auction.model,
+        year: item.auction.year,
+        mileageKm: item.auction.mileageKm,
+        category: item.auction.category,
+        fuel: item.auction.fuel,
+        transmission: item.auction.transmission,
+        powerHp: item.auction.powerHp,
+        exteriorColor: item.auction.exteriorColor,
+        location: item.auction.location,
+        province: item.auction.province,
+        description: item.auction.description,
+        coverImage: item.auction.coverImage,
+        itvStatus: item.auction.itvStatus,
+        mechanicalStatus: item.auction.mechanicalStatus,
+        engineStartStatus: item.auction.engineStartStatus,
+        drivableStatus: item.auction.drivableStatus,
+        pickupCondition: item.auction.pickupCondition,
+        conditionNotes: item.auction.conditionNotes || '',
+        isDemo: true,
+        demoOnly: true,
+        sellerId: 'demo_catalog_dev',
+        sellerName: `${item.auction.sellerName} (Demo)`,
+        startingPrice: item.auction.startingPrice,
+        minIncrement: item.auction.minIncrement,
+        status: 'active',
+        featured: Boolean(item.auction.featured),
+        startsAt,
+        endsAt,
+        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      cfgBatch.set(doc(db, 'auditLogs', cfgLogId), {
-        id: cfgLogId,
-        actorId: adminUser.uid,
-        actorName: adminName,
-        actorRole: 'admin',
-        action: 'settings_updated',
-        targetType: 'platformSettings',
-        targetId: 'config',
-        summary: 'Configuración inicial de la plataforma creada en Firestore.',
-        createdAt: serverTimestamp(),
-      });
-      try {
-        await cfgBatch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, 'platformSettings/config');
-      }
+      count++;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `demoAuctions/${item.auction.id}`);
     }
   }
 

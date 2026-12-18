@@ -1,28 +1,38 @@
 # Security Summary
 
-Se han aplicado las correcciones de la segunda auditoría externa de AutoSubastas manteniendo íntegramente el plan gratuito **Firebase Spark** (sin Blaze, sin Cloud Functions, sin Firebase Storage y sin Gemini API):
+Resumen consolidado de las correcciones de seguridad y lógica de AutoSubastas tras la tercera ronda de auditoría técnica, manteniendo íntegramente el plan gratuito **Firebase Spark** (sin Blaze, sin Cloud Functions, sin Firebase Storage y sin servicios de pago):
 
-1. **Jerarquía de administradores con verificación de cuenta activa (`isAdmin`)**: Un administrador delegado requiere correo verificado, existencia en `/admins/{uid}`, existencia en `/users/{uid}` y `status == 'active'`. Si el propietario suspende al delegado, pierde sus privilegios de forma inmediata y no puede auto-reactivarse ni suspender a otros administradores.
-2. **Configuración global exclusiva del propietario (`/platformSettings/config`)**: Restringida estrictamente a `isOwnerAdmin()` en `firestore.rules`, `auctionService.ts` y `AdminPage.tsx` (modo solo lectura para delegados).
-3. **Auditoría obligatoria y verificación bidireccional (`/auditLogs`)**: Todas las operaciones críticas (registro, publicación, puja, aprobación, rechazo, cancelación, suspensión/reactivación de usuario, cambios de configuración, concesión y revocación de administradores) exigen en la misma transacción o batch su registro en `/auditLogs` mediante `hasMatchingAfterAuditLog()`, y las reglas de `/auditLogs` comprueban el cambio real comparando el estado anterior y el posterior.
-4. **Creación protegida de fotografías y correspondencia MIME (`/auctionMedia`)**: Solo se permiten altas antes de existir la subasta o mientras está en `pending_review` (por su vendedor), bloqueando altas en `active`, `ended_sold`, `ended_no_sale`, `rejected` y `cancelled`. `isMatchingDataUrlMime()` fuerza correspondencia exacta entre `data:image/(jpeg|png|webp);base64,...` y `mimeType`.
-5. **Cierre verificado por `request.time` y bloqueo de estados terminales**: Se impide cerrar antes de `endsAt`, adjudicar sin pujas o sin reserva alcanzada, reactivar estados terminales o producir adjudicaciones contradictorias en cierres concurrentes.
-6. **Reproducibilidad de pruebas**: Se ha incorporado `firebase-tools` en `devDependencies` de `package.json` junto con `@firebase/rules-unit-testing` y `vitest`.
+| Área | Estado actual en `firestore.rules` y aplicación |
+| :--- | :--- |
+| **Inmutabilidad de fotografías (`/auctionMedia`)** | `create` y `delete` permitidos únicamente al vendedor propietario verificado y activo cuando la subasta no existe aún o está en `draft`. `update` siempre prohibido (`false`). Eliminada la excepción `isAdmin()` en `delete` y eliminado el estado `rejected`: ni vendedores ni administradores pueden crear, modificar o borrar fotografías en `pending_review`, `active`, `ended_sold`, `ended_no_sale`, `rejected` o `cancelled`. |
+| **Bloqueo de vehículos ficticios en producción** | Eliminada la ruta `house_autosubastas` y las rutas locales `/src/assets/images/...` de `/auctions`. El catálogo de demostración queda aislado en `/demoAuctions/{demoId}`, bloqueado en producción (`demoModeEnabled` ausente o `false` por defecto) y sin pujas ni datos privados (`bids` y `private` en `false`). Defensa en profundidad en `HomePage`, `AuctionDetailPage`, `AdminPage` y `auctionService` (bloqueado en builds de producción y sin pujas ni notificaciones reales). |
+| **Jerarquía de administradores y configuración global** | `isAdmin()` exige para delegados correo verificado, existencia en `/admins/{uid}`, existencia en `/users/{uid}` y `status == 'active'`. `/platformSettings/config` es editable exclusivamente por `isOwnerAdmin()` con auditoría vinculada. |
+| **Inmutabilidad de anuncios e instantáneas** | Ciclo `draft` (editable) -> `pending_review` (congelado) -> `active` (inmutable con `/snapshots/approved` obligatorio) -> estados terminales (`ended_sold`, `ended_no_sale`, `rejected`, `cancelled`). Reenvíos tras rechazo mediante nueva versión (`v2+`) conservando historial. |
+| **Reserva automática, anti-sniping y auditoría** | Cálculo y validación atómica de `reserveMet` contra `/private/details`, extensión anti-sniping verificada con `request.time`, y auditoría bidireccional obligatoria en `/auditLogs`. |
+| **Fotografías sin dependencias externas** | Firestore Spark (`/auctionMedia`) es el proveedor por defecto 100 % operativo. La integración opcional con Cloudinary Free Tier no añade dependencias npm, está desactivada por defecto y no es obligatoria. |
+| **Limpieza de dependencias y artefactos** | Eliminadas referencias innecesarias de SDKs no utilizados (`package.json` y `metadata.json`), eliminado el archivo ZIP que se encontraba dentro de `public/` y añadido `*.zip` a `.gitignore`. |
 
 ## PoC Verification
 
-### 1. Suspensión inmediata de administrador delegado
-- **Vector**: El propietario suspende `delegatedAdmin` (`status: 'suspended'`); a continuación `delegatedAdmin` intenta leer `/users/seller1`, leer `/auctions/lot_active/private/details`, aprobar `lot_pending` o auto-reactivarse.
-- **Resultado en reglas**: `isAdmin()` comprueba `get(/users/$(uid)).data.status == 'active'` -> evalúa `false` inmediatamente; todas las operaciones devuelven `PERMISSION_DENIED`.
+### 1. Intento de borrado o alteración de fotografías en estados congelados / terminales (vendedor y administrador)
+- **Vector**: Un vendedor, un administrador delegado o el administrador propietario intentan ejecutar `deleteDoc` o `updateDoc` o `setDoc` sobre `/auctionMedia/{mediaId}` vinculado a una subasta en `pending_review`, `active`, `ended_sold`, `ended_no_sale`, `rejected` o `cancelled`.
+- **Validación en `firestore.rules`**:
+  - `allow update: if false;` rechaza cualquier modificación en todos los estados.
+  - `allow create` y `allow delete` exigen `ownerId == request.auth.uid` y `(!exists(/auctions/$(auctionId)) || (sellerId == request.auth.uid && status == 'draft'))`, sin excepción `isAdmin()` ni estado `rejected`.
+- **Resultado esperado en reglas**: `PERMISSION_DENIED` en todos los estados congelados y terminales tanto para vendedor como para administradores; `ALLOW` únicamente al propietario cuando la subasta aún no existe o está en `draft`.
 
-### 2. Intento de modificación de `/platformSettings/config` por administrador delegado
-- **Vector**: `delegatedAdmin` activo intenta modificar `requireAdminApproval`, `antiSnipingWindowSeconds` o `commissionsEnabled` en `/platformSettings/config` con un batch incluyendo auditoría.
-- **Resultado en reglas**: `/platformSettings/config` exige `isOwnerAdmin()` -> `PERMISSION_DENIED`.
+### 2. Intento de insertar vehículos ficticios en producción o pujar sobre catálogo de demostración
+- **Vector A**: El propietario intenta insertar un anuncio ficticio con `sellerId: 'house_autosubastas'` o con `coverImage: '/src/assets/images/...'` en `/auctions/{id}`.
+  - **Resultado en reglas**: `/auctions.create` exige `sellerId == request.auth.uid` y `isValidImageUrl()` solo admite `https://` o `media://` -> `PERMISSION_DENIED`.
+- **Vector B**: El propietario intenta escribir en `/demoAuctions/{demoId}` con la configuración por defecto de producción (`demoModeEnabled` ausente o `false`).
+  - **Resultado en reglas**: `isDemoModeEnabled()` evalúa `false` -> `PERMISSION_DENIED`.
+- **Vector C**: Un usuario autenticado intenta registrar una puja en `/demoAuctions/{demoId}/bids/{bidId}` o sobre una subasta heredada con `sellerId == 'house_autosubastas'`, o emitir una notificación referenciándola.
+  - **Resultado en reglas**: `/demoAuctions/*/bids` tiene `allow read, write: if false;`, y `/auctions.update`, `/auctions/*/bids.create` y `/users/*/notifications.create` exigen `sellerId != 'house_autosubastas'` -> `PERMISSION_DENIED`.
 
-### 3. Operaciones críticas sin auditoría o registros administrativos fabricados
-- **Vector**: Un usuario intenta registrarse, publicar o pujar sin crear el documento en `/auditLogs`; o un administrador intenta aprobar/cancelar/conceder/revocar sin auditoría, o crear un log `auction_approve` / `settings_updated` sin cambiar el documento objetivo.
-- **Resultado en reglas**: `hasMatchingAfterAuditLog()` rechaza la operación principal sin log, y las reglas de `/auditLogs` rechazan cualquier log que no demuestre el cambio exacto entre `get`/`exists` y `getAfter`/`existsAfter` -> `PERMISSION_DENIED`.
+### 3. Modo de pruebas / desarrollo controlado para catálogo demo
+- **Vector**: En un entorno de desarrollo/pruebas, `ownerAdmin` activa explícitamente `demoModeEnabled: true` en `/platformSettings/config` (con auditoría vinculada) y escribe un documento válido en `/demoAuctions/{demoId}`.
+- **Resultado en reglas**: Lectura y escritura administrativa en `/demoAuctions/{demoId}` permitidas mientras `demoModeEnabled == true`, manteniendo `/demoAuctions/{demoId}/bids` y `/demoAuctions/{demoId}/private` cerrados permanentemente (`false`).
 
-### 4. Fotografía en subasta activa/finalizada y MIME incompatible
-- **Vector**: Un vendedor intenta crear un documento en `/auctionMedia` apuntando a `lot_active` o `lot_sold`, o sube `data:image/jpeg;base64,...` declarando `mimeType: 'image/png'`.
-- **Resultado en reglas**: La regla de `create` exige `!exists(/auctions/$(auctionId))` o `status == 'pending_review'` y `isMatchingDataUrlMime()` exige coincidencia exacta -> `PERMISSION_DENIED`.
+### 4. Estado honesto de verificación de pruebas
+- Las pruebas automatizadas de reglas residen en `firestore.rules.test.ts` y requieren Firebase Firestore Emulator (`npm run test:rules`, que precisa Node.js 20+ y Java 21+ en el entorno de ejecución).
+- La validación sintáctica y semántica estática de reglas (`npm run lint:rules`), los tests unitarios de Vitest (`src/lib/youtube.test.ts`), la verificación de tipos (`npm run lint`) y el compilado de producción (`npm run build`) se ejecutan directamente en Node.js; si el entorno de ejecución carece de Java (JRE/JDK), el emulador de Firestore no puede arrancarse y dicha limitación debe reportarse explícitamente sin dar la suite de emulador por aprobada.

@@ -2,7 +2,5 @@
   "name": "AutoSubastas",
   "description": "Plataforma española de subastas online de vehículos clásicos, deportivos, de colección y de segunda mano con pujas verificadas en tiempo real.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": []
 }

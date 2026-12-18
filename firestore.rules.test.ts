@@ -1,6 +1,6 @@
 /**
  * AutoSubastas — Suite Ejecutable de Pruebas de Seguridad de Firestore Rules
- * (Primera y Segunda Auditoría Externa)
+ * (Primera, Segunda y Tercera Auditoría Externa)
  *
  * Ejecución reproducible (incluye firebase-tools en devDependencies; requiere Node.js 20+ y Java 21+):
  *   npm run test:rules
@@ -370,6 +370,25 @@ async function seedBaseFixtures(): Promise<void> {
     await setDoc(
       doc(db, 'auctions', 'lot_rejected', 'private', 'details'),
       makePrivateDetailsDoc('lot_rejected', 'seller1', 25000)
+    );
+
+    // Subasta finalizada sin venta (ended_no_sale)
+    await setDoc(
+      doc(db, 'auctions', 'lot_no_sale'),
+      makeAuctionDoc('lot_no_sale', 'seller1', {
+        status: 'ended_no_sale',
+        currentBid: 21000,
+        bidCount: 1,
+        highestBidderId: 'bidder1',
+        highestBidderName: 'Pujador 1',
+        lastBidId: 'bid_nosale_1',
+        reserveMet: false,
+        endsAt: Timestamp.fromMillis(nowFloorSecMs() - 60_000),
+      })
+    );
+    await setDoc(
+      doc(db, 'auctions', 'lot_no_sale', 'private', 'details'),
+      makePrivateDetailsDoc('lot_no_sale', 'seller1', 25000)
     );
 
     // Subasta cancelada (cancelled)
@@ -1729,6 +1748,115 @@ describe('5. Protección de Fotografías y Validación MIME-to-DataURL (Segunda 
       })
     );
   });
+
+  it('AUD3-01: permite borrar fotografías únicamente al propietario en estado draft o antes de crear la subasta (denegado a terceros y admins)', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const otherUserDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const delegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+
+    // 1. Fotografía de subasta todavía inexistente -> vendedor puede crear y borrar; tercero y admin NO pueden borrar
+    await assertSucceeds(
+      setDoc(doc(sellerDb, 'auctionMedia', 'media_pre_del_1'), {
+        id: 'media_pre_del_1',
+        ownerId: 'seller1',
+        auctionId: 'lot_not_created_yet',
+        dataUrl: SAMPLE_JPEG_DATA_URL,
+        mimeType: 'image/jpeg',
+        createdAt: serverTimestamp(),
+      })
+    );
+    await assertFails(deleteDoc(doc(otherUserDb, 'auctionMedia', 'media_pre_del_1')));
+    await assertFails(deleteDoc(doc(delegatedDb, 'auctionMedia', 'media_pre_del_1')));
+    await assertFails(deleteDoc(doc(ownerDb, 'auctionMedia', 'media_pre_del_1')));
+    await assertSucceeds(deleteDoc(doc(sellerDb, 'auctionMedia', 'media_pre_del_1')));
+
+    // 2. Fotografía en subasta en estado draft -> vendedor propietario puede borrar; admin y tercero NO
+    await assertSucceeds(
+      setDoc(doc(sellerDb, 'auctionMedia', 'media_draft_del_1'), {
+        id: 'media_draft_del_1',
+        ownerId: 'seller1',
+        auctionId: 'lot_draft',
+        dataUrl: SAMPLE_PNG_DATA_URL,
+        mimeType: 'image/png',
+        createdAt: serverTimestamp(),
+      })
+    );
+    await assertFails(deleteDoc(doc(otherUserDb, 'auctionMedia', 'media_draft_del_1')));
+    await assertFails(deleteDoc(doc(delegatedDb, 'auctionMedia', 'media_draft_del_1')));
+    await assertFails(deleteDoc(doc(ownerDb, 'auctionMedia', 'media_draft_del_1')));
+    await assertSucceeds(deleteDoc(doc(sellerDb, 'auctionMedia', 'media_draft_del_1')));
+  });
+
+  it('AUD3-02: prohíbe crear, editar o borrar fotografías en pending_review, active, ended_sold, ended_no_sale, rejected y cancelled tanto para vendedor como para administradores', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const delegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+
+    const frozenTargets: Array<[string, string]> = [
+      ['media_frz_pending', 'lot_pending'],
+      ['media_frz_active', 'lot_active'],
+      ['media_frz_sold', 'lot_sold'],
+      ['media_frz_nosale', 'lot_no_sale'],
+      ['media_frz_rejected', 'lot_rejected'],
+      ['media_frz_cancelled', 'lot_cancelled'],
+    ];
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      const createdAt = Timestamp.fromMillis(nowFloorSecMs() - 120_000);
+      for (const [mediaId, auctionId] of frozenTargets) {
+        await setDoc(doc(db, 'auctionMedia', mediaId), {
+          id: mediaId,
+          ownerId: 'seller1',
+          auctionId,
+          dataUrl: SAMPLE_JPEG_DATA_URL,
+          mimeType: 'image/jpeg',
+          createdAt,
+        });
+      }
+    });
+
+    for (const [mediaId, auctionId] of frozenTargets) {
+      // Borrado DENEGADO para vendedor, administrador delegado y administrador propietario
+      await assertFails(deleteDoc(doc(sellerDb, 'auctionMedia', mediaId)));
+      await assertFails(deleteDoc(doc(delegatedDb, 'auctionMedia', mediaId)));
+      await assertFails(deleteDoc(doc(ownerDb, 'auctionMedia', mediaId)));
+
+      // Edición (update) DENEGADA para todos los roles
+      await assertFails(
+        updateDoc(doc(sellerDb, 'auctionMedia', mediaId), { dataUrl: SAMPLE_PNG_DATA_URL })
+      );
+      await assertFails(
+        updateDoc(doc(delegatedDb, 'auctionMedia', mediaId), { dataUrl: SAMPLE_PNG_DATA_URL })
+      );
+      await assertFails(
+        updateDoc(doc(ownerDb, 'auctionMedia', mediaId), { dataUrl: SAMPLE_PNG_DATA_URL })
+      );
+
+      // Alta de nuevas fotografías DENEGADA en todos los estados congelados/terminales
+      await assertFails(
+        setDoc(doc(sellerDb, 'auctionMedia', `new_${mediaId}`), {
+          id: `new_${mediaId}`,
+          ownerId: 'seller1',
+          auctionId,
+          dataUrl: SAMPLE_JPEG_DATA_URL,
+          mimeType: 'image/jpeg',
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(ownerDb, 'auctionMedia', `adm_${mediaId}`), {
+          id: `adm_${mediaId}`,
+          ownerId: 'ownerAdmin',
+          auctionId,
+          dataUrl: SAMPLE_JPEG_DATA_URL,
+          mimeType: 'image/jpeg',
+          createdAt: serverTimestamp(),
+        })
+      );
+    }
+  });
 });
 
 describe('6. Cierre de Subastas, Estados Terminales y Concurrencia (Segunda Auditoría #6)', () => {
@@ -2135,3 +2263,294 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
     await assertSucceeds(resubmitBatch.commit());
   });
 });
+
+describe('8. Bloqueo de Vehículos Ficticios en Producción y Aislamiento Demo (Tercera Auditoría)', () => {
+  function makeValidDemoDoc(demoId: string): Record<string, unknown> {
+    const now = Timestamp.fromMillis(nowFloorSecMs());
+    const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 3 * 86400_000);
+    return {
+      id: demoId,
+      slug: `demo-porsche-911-${demoId}`,
+      title: '1973 Porsche 911 Carrera 2.7 RS (Demo)',
+      make: 'Porsche',
+      model: '911 Carrera RS',
+      year: 1973,
+      mileageKm: 68400,
+      category: 'coleccion',
+      fuel: 'Gasolina',
+      transmission: 'Manual 5 vel.',
+      powerHp: 210,
+      exteriorColor: 'Blanco Grand Prix',
+      location: 'Madrid',
+      province: 'Madrid',
+      description: 'Vehículo de demostración aislado para entorno de desarrollo y pruebas.',
+      coverImage: '/src/assets/images/hero_porsche_911_classic_1797548452293.jpg',
+      itvStatus: 'en_vigor',
+      mechanicalStatus: 'funciona_correctamente',
+      engineStartStatus: 'arranca',
+      drivableStatus: 'se_desplaza',
+      pickupCondition: 'acordar',
+      conditionNotes: 'Solo demostración.',
+      isDemo: true,
+      demoOnly: true,
+      sellerId: 'demo_catalog_dev',
+      sellerName: 'Colección Demo (Demo)',
+      startingPrice: 145000,
+      minIncrement: 1000,
+      status: 'active',
+      featured: true,
+      startsAt: now,
+      endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+  }
+
+  it('AUD3-03: bloquea inserción de vehículos ficticios en /auctions y bloquea /demoAuctions en producción (demoModeEnabled ausente o false)', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const anonDb = dbOf(testEnv.unauthenticatedContext());
+    const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000);
+
+    // 1. Intento de insertar en /auctions con sellerId = house_autosubastas -> DENEGADO incluso para propietario
+    const fakeHouseBatch = writeBatch(ownerDb);
+    fakeHouseBatch.set(
+      doc(ownerDb, 'auctions', 'lot_fake_house'),
+      makeAuctionDoc('lot_fake_house', 'house_autosubastas', {
+        status: 'active',
+        hasReserve: false,
+        sellerDeclarationAccepted: true,
+        sellerDeclarationUserId: 'house_autosubastas',
+        sellerDeclarationAt: serverTimestamp(),
+        startsAt: serverTimestamp(),
+        endsAt,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    fakeHouseBatch.set(
+      doc(ownerDb, 'auctions', 'lot_fake_house', 'private', 'details'),
+      makePrivateDetailsDoc('lot_fake_house', 'house_autosubastas', 0, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    fakeHouseBatch.set(doc(ownerDb, 'auditLogs', 'log_sub_lot_fake_house'), {
+      id: 'log_sub_lot_fake_house',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_fake_house',
+      summary: 'Intento ficticio',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(fakeHouseBatch.commit());
+
+    // 2. Intento de insertar en /auctions usando imagen local del catálogo demo (/src/assets/images/...) -> DENEGADO
+    const localAssetBatch = writeBatch(ownerDb);
+    localAssetBatch.set(
+      doc(ownerDb, 'auctions', 'lot_local_img'),
+      makeAuctionDoc('lot_local_img', 'ownerAdmin', {
+        status: 'pending_review',
+        hasReserve: false,
+        coverImage: '/src/assets/images/hero_porsche_911_classic_1797548452293.jpg',
+        galleryImages: ['/src/assets/images/hero_porsche_911_classic_1797548452293.jpg'],
+        sellerDeclarationAccepted: true,
+        sellerDeclarationUserId: 'ownerAdmin',
+        sellerDeclarationAt: serverTimestamp(),
+        startsAt: serverTimestamp(),
+        endsAt,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    localAssetBatch.set(
+      doc(ownerDb, 'auctions', 'lot_local_img', 'private', 'details'),
+      makePrivateDetailsDoc('lot_local_img', 'ownerAdmin', 0, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    localAssetBatch.set(doc(ownerDb, 'auditLogs', 'log_sub_lot_local_img'), {
+      id: 'log_sub_lot_local_img',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_local_img',
+      summary: 'Intento con imagen local demo',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(localAssetBatch.commit());
+
+    // 3. En producción (demoModeEnabled ausente o false), escribir o leer /demoAuctions -> DENEGADO
+    await assertFails(
+      setDoc(doc(ownerDb, 'demoAuctions', 'demo_lot_1'), makeValidDemoDoc('demo_lot_1'))
+    );
+    await assertFails(getDoc(doc(anonDb, 'demoAuctions', 'demo_lot_1')));
+  });
+
+  it('AUD3-04: prohíbe pujas y notificaciones reales sobre vehículos demo y sobre subastas heredadas house_autosubastas', async () => {
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+
+    // Preparar subasta heredada con sellerId='house_autosubastas' para probar defensa en profundidad
+    const legacyEndsAt = Timestamp.fromMillis(nowFloorSecMs() + 3600_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(
+        doc(db, 'auctions', 'lot_legacy_house'),
+        makeAuctionDoc('lot_legacy_house', 'house_autosubastas', {
+          endsAt: legacyEndsAt,
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_legacy_house', 'private', 'details'),
+        makePrivateDetailsDoc('lot_legacy_house', 'house_autosubastas', 25000)
+      );
+    });
+
+    // 1. Puja atómica contra subasta heredada house_autosubastas -> DENEGADO
+    const legacyBid = writeBatch(bidderDb);
+    legacyBid.set(doc(bidderDb, 'auctions', 'lot_legacy_house', 'bids', 'bid_legacy_1'), {
+      id: 'bid_legacy_1',
+      auctionId: 'lot_legacy_house',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    legacyBid.update(doc(bidderDb, 'auctions', 'lot_legacy_house'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_legacy_1',
+      reserveMet: false,
+      endsAt: legacyEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(legacyBid, bidderDb, {
+      bidId: 'bid_legacy_1',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_legacy_house',
+      amount: 21000,
+    });
+    await assertFails(legacyBid.commit());
+
+    // 2. Notificación administrativa referenciando subasta house_autosubastas -> DENEGADO
+    await assertFails(
+      setDoc(doc(ownerDb, 'users', 'bidder1', 'notifications', 'notif_legacy_1'), {
+        id: 'notif_legacy_1',
+        userId: 'bidder1',
+        type: 'system',
+        title: 'Aviso demo',
+        message: 'No debería poder enviarse sobre una subasta ficticia.',
+        auctionId: 'lot_legacy_house',
+        read: false,
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    // 3. Cualquier lectura o escritura en /demoAuctions/{demoId}/bids o /private -> DENEGADO siempre
+    await assertFails(
+      setDoc(doc(bidderDb, 'demoAuctions', 'demo_lot_1', 'bids', 'bid_demo_1'), {
+        id: 'bid_demo_1',
+        auctionId: 'demo_lot_1',
+        bidderId: 'bidder1',
+        bidderName: 'Pujador 1',
+        amount: 150000,
+        createdAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      setDoc(doc(ownerDb, 'demoAuctions', 'demo_lot_1', 'private', 'details'), {
+        auctionId: 'demo_lot_1',
+        sellerId: 'demo_catalog_dev',
+        reservePrice: 160000,
+      })
+    );
+  });
+
+  it('AUD3-05: permite catálogo de demostración aislado en desarrollo/pruebas cuando el propietario activa demoModeEnabled=true (manteniendo pujas prohibidas)', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const delegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const anonDb = dbOf(testEnv.unauthenticatedContext());
+
+    // 1. Delegado NO puede activar demoModeEnabled -> DENEGADO
+    const delDemoBatch = writeBatch(delegatedDb);
+    delDemoBatch.set(
+      doc(delegatedDb, 'platformSettings', 'config'),
+      makePlatformSettings({
+        demoModeEnabled: true,
+        lastAuditLogId: 'log_cfg_del_demo',
+        updatedBy: 'delegatedAdmin',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    delDemoBatch.set(doc(delegatedDb, 'auditLogs', 'log_cfg_del_demo'), {
+      id: 'log_cfg_del_demo',
+      actorId: 'delegatedAdmin',
+      actorName: 'Moderador',
+      actorRole: 'admin',
+      action: 'settings_updated',
+      targetType: 'platformSettings',
+      targetId: 'config',
+      summary: 'Intento de activar modo demo por delegado',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(delDemoBatch.commit());
+
+    // 2. Propietario activa demoModeEnabled=true con auditoría vinculada -> PERMITIDO
+    const enableDemoBatch = writeBatch(ownerDb);
+    enableDemoBatch.set(
+      doc(ownerDb, 'platformSettings', 'config'),
+      makePlatformSettings({
+        demoModeEnabled: true,
+        lastAuditLogId: 'log_cfg_enable_demo',
+        updatedBy: 'ownerAdmin',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    enableDemoBatch.set(doc(ownerDb, 'auditLogs', 'log_cfg_enable_demo'), {
+      id: 'log_cfg_enable_demo',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'settings_updated',
+      targetType: 'platformSettings',
+      targetId: 'config',
+      summary: 'Modo demo habilitado temporalmente en entorno de pruebas',
+      createdAt: serverTimestamp(),
+    });
+    await assertSucceeds(enableDemoBatch.commit());
+
+    // 3. Con demoModeEnabled=true, propietario puede crear y visitantes leer en /demoAuctions
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'demoAuctions', 'demo_lot_1'), makeValidDemoDoc('demo_lot_1'))
+    );
+    await assertSucceeds(getDoc(doc(anonDb, 'demoAuctions', 'demo_lot_1')));
+
+    // 4. Delegado NO puede escribir en /demoAuctions
+    await assertFails(
+      setDoc(doc(delegatedDb, 'demoAuctions', 'demo_lot_2'), makeValidDemoDoc('demo_lot_2'))
+    );
+
+    // 5. Incluso con demoModeEnabled=true, las pujas en /demoAuctions siguen permanentemente bloqueadas
+    await assertFails(
+      setDoc(doc(bidderDb, 'demoAuctions', 'demo_lot_1', 'bids', 'bid_demo_blocked'), {
+        id: 'bid_demo_blocked',
+        auctionId: 'demo_lot_1',
+        bidderId: 'bidder1',
+        bidderName: 'Pujador 1',
+        amount: 146000,
+        createdAt: serverTimestamp(),
+      })
+    );
+  });
+});
+

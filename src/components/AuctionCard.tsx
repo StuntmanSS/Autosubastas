@@ -8,7 +8,7 @@ import {
   getCountdown,
   getEffectiveStatusLabel,
 } from '../lib/format';
-import type { Auction } from '../types/models';
+import { isDemoAuction, type Auction } from '../types/models';
 import { VehicleConditionCompactLabels } from './VehicleConditionBadges';
 import { VehicleImage } from './VehicleImage';
 
@@ -22,6 +22,7 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
   const displayPrice = auction.currentBid > 0 ? auction.currentBid : auction.startingPrice;
   const statusLabel = getEffectiveStatusLabel(auction, nowMs);
   const isLive = auction.status === 'active' && !countdown.expired;
+  const demoLot = isDemoAuction(auction);
 
   return (
     <Link
@@ -48,7 +49,7 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
             }`}
           >
             <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{isLive ? countdown.compact : statusLabel}</span>
+            <span>{demoLot ? 'Demo (solo pruebas)' : isLive ? countdown.compact : statusLabel}</span>
           </span>
 
           {auction.youtubeVideoId && (
@@ -65,11 +66,13 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
         <div className="flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
           <span>{CATEGORY_LABELS[auction.category]}</span>
           <span>
-            {auction.hasReserve
-              ? auction.reserveMet
-                ? 'Reserva alcanzada'
-                : 'Con reserva'
-              : 'Sin reserva'}
+            {demoLot
+              ? 'Catálogo demo'
+              : auction.hasReserve
+                ? auction.reserveMet
+                  ? 'Reserva alcanzada'
+                  : 'Con reserva'
+                : 'Sin reserva'}
           </span>
         </div>
 

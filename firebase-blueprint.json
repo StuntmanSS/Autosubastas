@@ -264,6 +264,7 @@
         "featuredListingsEnabled": { "type": "boolean" },
         "promotedListingsEnabled": { "type": "boolean" },
         "proAccountsEnabled": { "type": "boolean" },
+        "demoModeEnabled": { "type": "boolean", "description": "Solo para desarrollo/pruebas; desactivado por defecto en producción." },
         "lastAuditLogId": { "type": "string", "maxLength": 128, "pattern": "^log_cfg_[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "maxLength": 128 }
@@ -306,6 +307,31 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "auctionId", "dataUrl", "mimeType", "createdAt"]
+    },
+    "DemoAuction": {
+      "title": "DemoAuction",
+      "description": "Vehículo de demostración aislado en /demoAuctions para pruebas en desarrollo; jamás admite pujas reales ni notificaciones.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 3, "maxLength": 140, "pattern": "^[a-z0-9\\-]+$" },
+        "title": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "make": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "year": { "type": "integer" },
+        "mileageKm": { "type": "integer" },
+        "category": { "type": "string", "enum": ["clasico", "deportivo", "coleccion", "segunda_mano", "todoterreno", "moto"] },
+        "isDemo": { "type": "boolean" },
+        "demoOnly": { "type": "boolean" },
+        "sellerId": { "type": "string", "enum": ["demo_catalog_dev"] },
+        "sellerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "startingPrice": { "type": "number" },
+        "minIncrement": { "type": "number" },
+        "status": { "type": "string", "enum": ["active"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "title", "make", "model", "year", "mileageKm", "category", "isDemo", "demoOnly", "sellerId", "sellerName", "coverImage", "startingPrice", "minIncrement", "status", "updatedAt"]
     }
   },
   "firestore": {
@@ -359,7 +385,11 @@
     },
     "/auctionMedia/{mediaId}": {
       "schema": { "$ref": "#/entities/AuctionMedia" },
-      "description": "Fotografías comprimidas en Firestore gratuito (inmutables tras envío a revisión)."
+      "description": "Fotografías comprimidas en Firestore gratuito (creación y borrado solo en borrador; inmutables tras envío a revisión)."
+    },
+    "/demoAuctions/{demoId}": {
+      "schema": { "$ref": "#/entities/DemoAuction" },
+      "description": "Catálogo ficticio de desarrollo/pruebas aislado de /auctions; bloqueado en producción salvo demoModeEnabled==true, sin pujas ni notificaciones."
     }
   }
 }

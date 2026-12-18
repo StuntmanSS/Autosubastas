@@ -34,6 +34,7 @@ import {
   getAuctionApprovedSnapshot,
   getAuctionPrivateDetails,
   grantAdminRole,
+  isDemoCatalogEnvironmentEnabled,
   loadAdminDashboardData,
   moderateAuction,
   revokeAdminRole,
@@ -236,10 +237,14 @@ export const AdminPage: React.FC = () => {
       const count = await seedInitialShowcaseCatalog(firebaseUser, adminName);
       setFeedback(
         count > 0
-          ? `Se han publicado ${count} lotes iniciales en Firestore con sus instantáneas inmutables.`
-          : 'Los lotes iniciales ya estaban publicados.'
+          ? `Se han cargado ${count} vehículos ficticios en /demoAuctions (aislados de /auctions, solo desarrollo).`
+          : 'Los vehículos de demostración ya existían en /demoAuctions.'
       );
       await loadAll();
+    } catch (err) {
+      setFeedback(
+        err instanceof Error ? err.message : 'No se pudo cargar el catálogo de demostración.'
+      );
     } finally {
       setBusyId(null);
     }
@@ -321,14 +326,18 @@ export const AdminPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={busyId === 'seed'}
-          onClick={() => void handleSeedInitial()}
-          className="rounded-lg border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors self-start md:self-auto"
-        >
-          {busyId === 'seed' ? 'Creando lotes...' : 'Copiar ejemplos a Firestore (pruebas)'}
-        </button>
+        {isDemoCatalogEnvironmentEnabled() && isOwnerAdmin && (
+          <button
+            type="button"
+            disabled={busyId === 'seed'}
+            onClick={() => void handleSeedInitial()}
+            className="rounded-lg border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors self-start md:self-auto"
+          >
+            {busyId === 'seed'
+              ? 'Cargando demo...'
+              : 'Cargar catálogo demo en /demoAuctions (solo desarrollo)'}
+          </button>
+        )}
       </div>
 
       {/* Diagnóstico compacto de infraestructura Spark */}

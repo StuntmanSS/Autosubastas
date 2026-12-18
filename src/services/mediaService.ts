@@ -8,6 +8,14 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const SAFE_CLOUDINARY_PARAM = /^[a-zA-Z0-9_-]{2,64}$/;
 
+/**
+ * Servicio de fotografías de AutoSubastas compatible con Firebase Spark gratuito:
+ * - Modo por defecto (100 % operativo sin servicios externos ni Firebase Storage):
+ *   compresión en navegador + almacenamiento en Firestore (`/auctionMedia`).
+ * - Modo opcional desactivado por defecto (`cloudinary_free`): sin dependencias npm
+ *   adicionales (usa XMLHttpRequest estándar); solo se habilita si el despliegue define
+ *   explícitamente `VITE_CLOUDINARY_CLOUD_NAME` y `VITE_CLOUDINARY_UPLOAD_PRESET`.
+ */
 const CLOUDINARY_CLOUD_NAME = (import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
 const CLOUDINARY_UPLOAD_PRESET = (import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || '').trim();
 

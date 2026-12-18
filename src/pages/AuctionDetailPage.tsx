@@ -41,11 +41,12 @@ import {
   subscribeToAuctionBids,
   toggleWatchlist,
 } from '../services/auctionService';
-import type {
-  Auction,
-  AuctionApprovedSnapshot,
-  AuctionPrivateDetails,
-  Bid,
+import {
+  isDemoAuction,
+  type Auction,
+  type AuctionApprovedSnapshot,
+  type AuctionPrivateDetails,
+  type Bid,
 } from '../types/models';
 
 export const AuctionDetailPage: React.FC = () => {
@@ -94,7 +95,7 @@ export const AuctionDetailPage: React.FC = () => {
       setAuction(found);
       setLoading(false);
 
-      if (found.isShowcasePreview) {
+      if (isDemoAuction(found)) {
         const seed = SHOWCASE_AUCTIONS.find((s) => s.auction.id === found.id);
         setBids(seed ? seed.sampleBids : []);
         return;
@@ -146,9 +147,9 @@ export const AuctionDetailPage: React.FC = () => {
     return () => window.clearInterval(id);
   }, []);
 
-  // Seguimiento y datos privados SOLO para vendedor o administrador
+  // Seguimiento y datos privados SOLO para vendedor o administrador en subastas reales
   useEffect(() => {
-    if (!auction || auction.isShowcasePreview || !firebaseUser) {
+    if (!auction || isDemoAuction(auction) || !firebaseUser) {
       setPrivateDetails(null);
       setFollowing(false);
       return;
@@ -163,7 +164,7 @@ export const AuctionDetailPage: React.FC = () => {
     } else {
       setPrivateDetails(null);
     }
-  }, [auction?.id, auction?.sellerId, auction?.isShowcasePreview, firebaseUser?.uid, isAdmin]);
+  }, [auction?.id, auction?.sellerId, auction?.isShowcasePreview, auction?.isDemo, firebaseUser?.uid, isAdmin]);
 
   const countdown = useMemo(
     () => (auction ? getCountdown(auction.endsAt, nowMs) : null),
@@ -173,14 +174,14 @@ export const AuctionDetailPage: React.FC = () => {
   useEffect(() => {
     if (
       auction &&
-      !auction.isShowcasePreview &&
+      !isDemoAuction(auction) &&
       auction.status === 'active' &&
       countdown?.expired &&
       firebaseUser
     ) {
       void finalizeExpiredAuction(auction.id);
     }
-  }, [auction?.id, auction?.status, auction?.isShowcasePreview, countdown?.expired, firebaseUser]);
+  }, [auction?.id, auction?.status, auction?.isShowcasePreview, auction?.isDemo, countdown?.expired, firebaseUser]);
 
   const minNextBid = useMemo(() => {
     if (!auction) return 0;
@@ -207,11 +208,9 @@ export const AuctionDetailPage: React.FC = () => {
       return;
     }
 
-    if (auction.isShowcasePreview) {
+    if (isDemoAuction(auction)) {
       setBidError(
-        isAdmin
-          ? 'Este lote está en modo vista previa. Activa el catálogo inicial en Firestore desde la portada o Administración para habilitar pujas reales.'
-          : 'Este lote es una vista previa inicial. Las pujas en vivo estarán disponibles en cuanto el administrador active el catálogo.'
+        'Este vehículo pertenece al catálogo de demostración de desarrollo y no admite pujas reales.'
       );
       return;
     }
@@ -353,7 +352,7 @@ export const AuctionDetailPage: React.FC = () => {
               <span>Crear nueva versión (v{(auction.version || 1) + 1})</span>
             </Link>
           )}
-          {!auction.isShowcasePreview && auction.status !== 'draft' && (
+          {!isDemoAuction(auction) && auction.status !== 'draft' && (
             <button
               type="button"
               disabled={followBusy}
@@ -671,15 +670,14 @@ export const AuctionDetailPage: React.FC = () => {
               )}
 
               {/* Formulario de puja con confirmación explícita anti-pulsaciones accidentales */}
-              {auction.isShowcasePreview ? (
+              {isDemoAuction(auction) ? (
                 <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 space-y-2.5 text-xs text-[#92400E]">
                   <p className="font-semibold">
-                    Vehículo de muestra — Solo referencia visual
+                    Vehículo de demostración (solo desarrollo — sin pujas reales)
                   </p>
                   <p className="leading-relaxed">
-                    Este anuncio forma parte del catálogo inicial de muestra. Las pujas atómicas
-                    en Firestore funcionan sobre vehículos publicados por usuarios o activados en
-                    la base de datos.
+                    Este anuncio es ficticio y existe únicamente para pruebas en desarrollo. No
+                    admite pujas, seguimiento ni notificaciones reales.
                   </p>
                   <Link
                     to="/publicar"
