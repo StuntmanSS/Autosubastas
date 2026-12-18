@@ -34,6 +34,7 @@ import {
   getAuctionApprovedSnapshot,
   getAuctionPrivateDetails,
   grantAdminRole,
+  isDedicatedDevFirebaseProject,
   isDemoCatalogEnvironmentEnabled,
   loadAdminDashboardData,
   moderateAuction,
@@ -326,7 +327,7 @@ export const AdminPage: React.FC = () => {
           </p>
         </div>
 
-        {isDemoCatalogEnvironmentEnabled() && isOwnerAdmin && (
+        {isDemoCatalogEnvironmentEnabled() && isDedicatedDevFirebaseProject() && isOwnerAdmin && (
           <button
             type="button"
             disabled={busyId === 'seed'}

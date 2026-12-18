@@ -298,7 +298,6 @@ export interface PlatformSettings {
   featuredListingsEnabled: boolean;
   promotedListingsEnabled: boolean;
   proAccountsEnabled: boolean;
-  demoModeEnabled?: boolean;
   lastAuditLogId?: string;
   updatedAt: Timestamp | null;
   updatedBy: string;
@@ -329,5 +328,4 @@ export const DEFAULT_PLATFORM_SETTINGS: Omit<PlatformSettings, 'updatedAt' | 'up
   featuredListingsEnabled: false,
   promotedListingsEnabled: false,
   proAccountsEnabled: false,
-  demoModeEnabled: false,
 };

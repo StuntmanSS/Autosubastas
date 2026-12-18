@@ -1,18 +1,30 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import defaultProdFirebaseConfig from '../../firebase-applet-config.json';
+import { resolveFirebaseRuntimeSelection, type FirebaseEnvSource } from './firebaseEnv';
 
-const app = initializeApp(firebaseConfig);
+const resolvedRuntime = resolveFirebaseRuntimeSelection(
+  import.meta.env as unknown as FirebaseEnvSource,
+  defaultProdFirebaseConfig
+);
 
-// CRITICAL: Usar explícitamente firestoreDatabaseId del archivo de configuración.
+const app = initializeApp(resolvedRuntime.config);
+
+// CRITICAL: Usar explícitamente firestoreDatabaseId del proyecto seleccionado.
 // Firebase Storage NO se inicializa porque actualmente requiere plan de pago Blaze.
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db =
+  resolvedRuntime.config.firestoreDatabaseId &&
+  resolvedRuntime.config.firestoreDatabaseId !== '(default)'
+    ? getFirestore(app, resolvedRuntime.config.firestoreDatabaseId)
+    : getFirestore(app);
 export const auth = getAuth(app);
 
 export const FIREBASE_RUNTIME_CONFIG = {
-  projectId: firebaseConfig.projectId,
-  firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+  projectId: resolvedRuntime.config.projectId,
+  firestoreDatabaseId: resolvedRuntime.config.firestoreDatabaseId || '(default)',
+  environment: resolvedRuntime.environment,
+  isDedicatedDevProject: resolvedRuntime.isDedicatedDevProject,
 } as const;
 
 export const googleProvider = new GoogleAuthProvider();

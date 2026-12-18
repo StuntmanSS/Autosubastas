@@ -16,6 +16,7 @@ import {
 } from '../lib/format';
 import {
   isDemoCatalogEnvironmentEnabled,
+  listDevDemoAuctions,
   listPublicAuctions,
 } from '../services/auctionService';
 import type { Auction, ItvStatus, MechanicalStatus, VehicleCategory } from '../types/models';
@@ -53,13 +54,18 @@ export const HomePage: React.FC = () => {
         setAuctions(live);
         setUsingPreviewFallback(false);
       } else if (isDevDemoAllowed) {
-        setAuctions(
-          SHOWCASE_AUCTIONS.map((s) => ({
-            ...s.auction,
-            isShowcasePreview: true,
-            isDemo: true,
-          }))
-        );
+        const devDemos = await listDevDemoAuctions(24);
+        if (devDemos.length > 0) {
+          setAuctions(devDemos);
+        } else {
+          setAuctions(
+            SHOWCASE_AUCTIONS.map((s) => ({
+              ...s.auction,
+              isShowcasePreview: true,
+              isDemo: true,
+            }))
+          );
+        }
         setUsingPreviewFallback(true);
       } else {
         setAuctions([]);

@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "default": "TU_PROYECTO_FIREBASE_PRODUCCION",
+    "production": "TU_PROYECTO_FIREBASE_PRODUCCION",
+    "development": "TU_PROYECTO_FIREBASE_DESARROLLO"
+  }
+}

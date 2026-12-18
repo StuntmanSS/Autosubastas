@@ -110,13 +110,6 @@ service cloud.firestore {
         || get(/databases/$(database)/documents/platformSettings/config).data.requireAdminApproval == true;
     }
 
-    // Modo demostración estrictamente desactivado por defecto en producción (solo desarrollo/pruebas)
-    function isDemoModeEnabled() {
-      return hasPlatformSettings()
-        && 'demoModeEnabled' in get(/databases/$(database)/documents/platformSettings/config).data
-        && get(/databases/$(database)/documents/platformSettings/config).data.demoModeEnabled == true;
-    }
-
     // Fórmula anti-sniping exacta basada exclusivamente en request.time del servidor.
     function isValidBidEndsAt(existingEndsAt, incomingEndsAt) {
       let windowSec = getAntiSnipingWindowSec();
@@ -186,13 +179,6 @@ service cloud.firestore {
         && url.size() >= 1
         && url.size() <= 1000
         && url.matches('^(https://[a-zA-Z0-9._\\-/:%?=&+~#@!,]+|media://[a-zA-Z0-9_\\-]+)$');
-    }
-
-    function isValidDemoImageUrl(url) {
-      return url is string
-        && url.size() >= 1
-        && url.size() <= 1000
-        && url.matches('^(https://[a-zA-Z0-9._\\-/:%?=&+~#@!,]+|/src/assets/images/[a-zA-Z0-9._\\-]+\\.(jpg|jpeg|png|webp)|/assets/[a-zA-Z0-9._\\-]+\\.(jpg|jpeg|png|webp))$');
     }
 
     function isValidGalleryItem(items, idx) {
@@ -503,7 +489,7 @@ service cloud.firestore {
           'antiSnipingWindowSeconds', 'antiSnipingExtensionSeconds', 'minBidIncrementEur',
           'commissionsEnabled', 'buyerCommissionEur', 'sellerCommissionEur',
           'featuredListingsEnabled', 'promotedListingsEnabled', 'proAccountsEnabled',
-          'demoModeEnabled', 'lastAuditLogId', 'updatedAt', 'updatedBy'
+          'lastAuditLogId', 'updatedAt', 'updatedBy'
         ])
         && data.platformName is string && data.platformName.size() >= 2 && data.platformName.size() <= 60
         && data.requireAdminApproval is bool
@@ -517,7 +503,6 @@ service cloud.firestore {
         && data.featuredListingsEnabled is bool
         && data.promotedListingsEnabled is bool
         && data.proAccountsEnabled is bool
-        && (!('demoModeEnabled' in data) || data.demoModeEnabled is bool)
         && isValidId(data.lastAuditLogId)
         && data.lastAuditLogId.matches('^log_cfg_[a-zA-Z0-9_\\-]+$')
         && data.updatedAt is timestamp
@@ -553,58 +538,6 @@ service cloud.firestore {
         && data.mimeType in ['image/jpeg', 'image/webp', 'image/png']
         && isMatchingDataUrlMime(data.dataUrl, data.mimeType)
         && data.createdAt is timestamp;
-    }
-
-    function isValidDemoAuction(data, demoId) {
-      return data.keys().hasAll([
-          'id', 'slug', 'title', 'make', 'model', 'year', 'mileageKm', 'category',
-          'isDemo', 'demoOnly', 'sellerId', 'sellerName', 'coverImage',
-          'startingPrice', 'minIncrement', 'status', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'id', 'slug', 'title', 'make', 'model', 'year', 'mileageKm', 'category',
-          'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
-          'description', 'coverImage', 'itvStatus', 'mechanicalStatus',
-          'engineStartStatus', 'drivableStatus', 'pickupCondition', 'conditionNotes',
-          'isDemo', 'demoOnly', 'sellerId', 'sellerName',
-          'startingPrice', 'minIncrement', 'status', 'featured',
-          'startsAt', 'endsAt', 'createdAt', 'updatedAt'
-        ])
-        && isValidId(data.id)
-        && data.id == demoId
-        && isValidSlug(data.slug)
-        && data.title is string && data.title.size() >= 5 && data.title.size() <= 120
-        && data.make is string && data.make.size() >= 2 && data.make.size() <= 50
-        && data.model is string && data.model.size() >= 1 && data.model.size() <= 60
-        && data.year is int && data.year >= 1900 && data.year <= 2030
-        && data.mileageKm is int && data.mileageKm >= 0 && data.mileageKm <= 2500000
-        && data.category in ['clasico', 'deportivo', 'coleccion', 'segunda_mano', 'todoterreno', 'moto']
-        && isValidOptionalString(data, 'fuel', 40)
-        && isValidOptionalString(data, 'transmission', 40)
-        && (!('powerHp' in data) || (data.powerHp is int && data.powerHp >= 1 && data.powerHp <= 3000))
-        && isValidOptionalString(data, 'exteriorColor', 40)
-        && isValidOptionalString(data, 'location', 80)
-        && isValidOptionalString(data, 'province', 60)
-        && isValidOptionalString(data, 'description', 4000)
-        && (!('itvStatus' in data) || data.itvStatus in ['en_vigor', 'caducada', 'sin_itv', 'desconocido'])
-        && (!('mechanicalStatus' in data) || data.mechanicalStatus in ['funciona_correctamente', 'averiado', 'funciona_con_averias', 'desconocido'])
-        && (!('engineStartStatus' in data) || data.engineStartStatus in ['arranca', 'no_arranca', 'no_comprobado'])
-        && (!('drivableStatus' in data) || data.drivableStatus in ['se_desplaza', 'no_se_desplaza', 'no_comprobado'])
-        && (!('pickupCondition' in data) || data.pickupCondition in ['comprador', 'entrega_vendedor', 'acordar'])
-        && isValidOptionalString(data, 'conditionNotes', 2000)
-        && data.isDemo == true
-        && data.demoOnly == true
-        && data.sellerId == 'demo_catalog_dev'
-        && data.sellerName is string && data.sellerName.size() >= 2 && data.sellerName.size() <= 80
-        && isValidDemoImageUrl(data.coverImage)
-        && data.startingPrice is number && data.startingPrice >= 100 && data.startingPrice <= 20000000
-        && data.minIncrement is number && data.minIncrement >= 50 && data.minIncrement <= 50000
-        && data.status == 'active'
-        && (!('featured' in data) || data.featured is bool)
-        && (!('startsAt' in data) || data.startsAt is timestamp)
-        && (!('endsAt' in data) || data.endsAt is timestamp)
-        && (!('createdAt' in data) || data.createdAt is timestamp)
-        && data.updatedAt is timestamp;
     }
 
     // ==================== REGLAS POR COLECCIÓN ====================
@@ -702,11 +635,11 @@ service cloud.firestore {
             (isAdmin()
               && incoming().type in ['auction_approved', 'auction_rejected', 'auction_cancelled', 'system']
               && (
-                incoming().type == 'system'
+                (incoming().type == 'system' && (!('auctionId' in incoming()) || incoming().auctionId == ''))
                 || ('auctionId' in incoming()
                     && isValidId(incoming().auctionId)
                     && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
-                    && get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId != 'house_autosubastas')
+                    && !(get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId in ['house_autosubastas', 'demo_catalog_dev']))
               ))
             ||
             (incoming().type == 'outbid'
@@ -714,7 +647,7 @@ service cloud.firestore {
               && 'auctionId' in incoming()
               && isValidId(incoming().auctionId)
               && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
-              && get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId != 'house_autosubastas'
+              && !(get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId in ['house_autosubastas', 'demo_catalog_dev'])
               && get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == userId
               && userId != request.auth.uid
               && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid
@@ -728,7 +661,7 @@ service cloud.firestore {
               && 'auctionId' in incoming()
               && isValidId(incoming().auctionId)
               && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
-              && get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId != 'house_autosubastas'
+              && !(get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId in ['house_autosubastas', 'demo_catalog_dev'])
               && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid
               && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.bidCount == get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.bidCount + 1
               && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.updatedAt == request.time
@@ -910,7 +843,7 @@ service cloud.firestore {
           ||
           // Acción 2 (Puja atómica): plazo, incremento, anti-sniping exacto, reserva automática y auditoría obligatoria
           (existing().status == 'active'
-            && existing().sellerId != 'house_autosubastas'
+            && !(existing().sellerId in ['house_autosubastas', 'demo_catalog_dev'])
             && request.time < existing().endsAt
             && request.auth.uid != existing().sellerId
             && isActiveUserAccount()
@@ -1085,7 +1018,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && isActiveUserAccount()
           && exists(/databases/$(database)/documents/auctions/$(auctionId))
-          && get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId != 'house_autosubastas'
+          && !(get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId in ['house_autosubastas', 'demo_catalog_dev'])
           && get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId != request.auth.uid
           && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.lastBidId == bidId
           && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.currentBid == incoming().amount
@@ -1345,30 +1278,13 @@ service cloud.firestore {
         );
     }
 
-    // 9. Catálogo de demostración aislado (SOLO desarrollo/pruebas cuando demoModeEnabled == true; sin pujas ni notificaciones reales)
+    // 9. Catálogo de demostración — DENEGADO INCONDICIONALMENTE EN PRODUCCIÓN
+    // Ningún usuario ni administrador (incluido el propietario) puede leer, crear, modificar o eliminar /demoAuctions en producción.
+    // El catálogo de demostración solo existe en el proyecto Firebase Spark de desarrollo (firestore.dev.rules).
     match /demoAuctions/{demoId} {
-      allow get: if isValidId(demoId) && isDemoModeEnabled();
-      allow list: if isDemoModeEnabled();
-      allow create: if isOwnerAdmin()
-        && isDemoModeEnabled()
-        && isValidId(demoId)
-        && isValidDemoAuction(incoming(), demoId)
-        && incoming().updatedAt == request.time;
-      allow update: if isOwnerAdmin()
-        && isDemoModeEnabled()
-        && isValidId(demoId)
-        && isValidDemoAuction(incoming(), demoId)
-        && incoming().updatedAt == request.time;
-      allow delete: if isOwnerAdmin()
-        && isDemoModeEnabled()
-        && isValidId(demoId);
+      allow read, write: if false;
 
-      // Los vehículos ficticios JAMÁS admiten pujas reales ni datos privados de vendedores reales
-      match /bids/{bidId} {
-        allow read, write: if false;
-      }
-
-      match /private/{docId} {
+      match /{subcollection=**} {
         allow read, write: if false;
       }
     }

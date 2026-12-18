@@ -1,6 +1,6 @@
 /**
  * AutoSubastas — Suite Ejecutable de Pruebas de Seguridad de Firestore Rules
- * (Primera, Segunda y Tercera Auditoría Externa)
+ * (Primera, Segunda, Tercera y Cuarta Auditoría Externa)
  *
  * Ejecución reproducible (incluye firebase-tools en devDependencies; requiere Node.js 20+ y Java 21+):
  *   npm run test:rules
@@ -21,9 +21,11 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   Timestamp,
+  collection,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -31,7 +33,8 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 
-const PROJECT_ID = 'autosubastas-rules-test';
+const PROJECT_ID = 'autosubastas-rules-test-prod';
+const DEV_PROJECT_ID = 'autosubastas-rules-test-dev';
 const OWNER_EMAIL = 'stuntmanparts@gmail.com';
 const SAMPLE_IMAGE_URL = 'https://res.cloudinary.com/demo/image/upload/v1/car_front.jpg';
 const SAMPLE_IMAGE_URL_2 = 'https://res.cloudinary.com/demo/image/upload/v1/car_rear.jpg';
@@ -40,6 +43,7 @@ const SAMPLE_PNG_DATA_URL = 'data:image/png;base64,AAAA1234567890+/==ABCDEFGHIJ'
 const SAMPLE_WEBP_DATA_URL = 'data:image/webp;base64,AAAA1234567890+/==ABCDEFGHIJ';
 
 let testEnv: RulesTestEnvironment;
+let devTestEnv: RulesTestEnvironment;
 
 function dbOf(ctx: RulesTestContext): Firestore {
   return ctx.firestore() as unknown as Firestore;
@@ -413,12 +417,30 @@ function authCtx(uid: string, email: string, emailVerified = true): RulesTestCon
   });
 }
 
+function devAuthCtx(uid: string, email: string, emailVerified = true): RulesTestContext {
+  return devTestEnv.authenticatedContext(uid, {
+    email,
+    email_verified: emailVerified,
+  });
+}
+
 beforeAll(async () => {
-  const rules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const prodRules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const devRules = readFileSync(resolve(process.cwd(), 'firestore.dev.rules'), 'utf8');
+
   testEnv = await initializeTestEnvironment({
     projectId: PROJECT_ID,
     firestore: {
-      rules,
+      rules: prodRules,
+      host: '127.0.0.1',
+      port: 8080,
+    },
+  });
+
+  devTestEnv = await initializeTestEnvironment({
+    projectId: DEV_PROJECT_ID,
+    firestore: {
+      rules: devRules,
       host: '127.0.0.1',
       port: 8080,
     },
@@ -429,10 +451,14 @@ afterAll(async () => {
   if (testEnv) {
     await testEnv.cleanup();
   }
+  if (devTestEnv) {
+    await devTestEnv.cleanup();
+  }
 });
 
 beforeEach(async () => {
   await testEnv.clearFirestore();
+  await devTestEnv.clearFirestore();
   await seedBaseFixtures();
 });
 
@@ -2264,7 +2290,7 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
   });
 });
 
-describe('8. Bloqueo de Vehículos Ficticios en Producción y Aislamiento Demo (Tercera Auditoría)', () => {
+describe('8. Separación Real de Entornos y Bloqueo Absoluto de /demoAuctions en Producción (Cuarta Auditoría)', () => {
   function makeValidDemoDoc(demoId: string): Record<string, unknown> {
     const now = Timestamp.fromMillis(nowFloorSecMs());
     const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 3 * 86400_000);
@@ -2306,46 +2332,48 @@ describe('8. Bloqueo de Vehículos Ficticios en Producción y Aislamiento Demo (
     };
   }
 
-  it('AUD3-03: bloquea inserción de vehículos ficticios en /auctions y bloquea /demoAuctions en producción (demoModeEnabled ausente o false)', async () => {
+  it('AUD3-03: producción impide crear subastas ficticias en /auctions (house_autosubastas, demo_catalog_dev o imágenes locales)', async () => {
     const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
-    const anonDb = dbOf(testEnv.unauthenticatedContext());
     const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000);
 
-    // 1. Intento de insertar en /auctions con sellerId = house_autosubastas -> DENEGADO incluso para propietario
-    const fakeHouseBatch = writeBatch(ownerDb);
-    fakeHouseBatch.set(
-      doc(ownerDb, 'auctions', 'lot_fake_house'),
-      makeAuctionDoc('lot_fake_house', 'house_autosubastas', {
-        status: 'active',
-        hasReserve: false,
-        sellerDeclarationAccepted: true,
-        sellerDeclarationUserId: 'house_autosubastas',
-        sellerDeclarationAt: serverTimestamp(),
-        startsAt: serverTimestamp(),
-        endsAt,
+    // 1. Intento de insertar en /auctions con sellerId ficticio -> DENEGADO incluso para propietario
+    for (const fakeSeller of ['house_autosubastas', 'demo_catalog_dev']) {
+      const lotId = `lot_fake_${fakeSeller}`;
+      const fakeBatch = writeBatch(ownerDb);
+      fakeBatch.set(
+        doc(ownerDb, 'auctions', lotId),
+        makeAuctionDoc(lotId, fakeSeller, {
+          status: 'active',
+          hasReserve: false,
+          sellerDeclarationAccepted: true,
+          sellerDeclarationUserId: fakeSeller,
+          sellerDeclarationAt: serverTimestamp(),
+          startsAt: serverTimestamp(),
+          endsAt,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      fakeBatch.set(
+        doc(ownerDb, 'auctions', lotId, 'private', 'details'),
+        makePrivateDetailsDoc(lotId, fakeSeller, 0, {
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      fakeBatch.set(doc(ownerDb, 'auditLogs', `log_sub_${lotId}`), {
+        id: `log_sub_${lotId}`,
+        actorId: 'ownerAdmin',
+        actorName: 'Propietario',
+        actorRole: 'admin',
+        action: 'auction_submitted',
+        targetType: 'auction',
+        targetId: lotId,
+        summary: 'Intento ficticio',
         createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    fakeHouseBatch.set(
-      doc(ownerDb, 'auctions', 'lot_fake_house', 'private', 'details'),
-      makePrivateDetailsDoc('lot_fake_house', 'house_autosubastas', 0, {
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    fakeHouseBatch.set(doc(ownerDb, 'auditLogs', 'log_sub_lot_fake_house'), {
-      id: 'log_sub_lot_fake_house',
-      actorId: 'ownerAdmin',
-      actorName: 'Propietario',
-      actorRole: 'admin',
-      action: 'auction_submitted',
-      targetType: 'auction',
-      targetId: 'lot_fake_house',
-      summary: 'Intento ficticio',
-      createdAt: serverTimestamp(),
-    });
-    await assertFails(fakeHouseBatch.commit());
+      });
+      await assertFails(fakeBatch.commit());
+    }
 
     // 2. Intento de insertar en /auctions usando imagen local del catálogo demo (/src/assets/images/...) -> DENEGADO
     const localAssetBatch = writeBatch(ownerDb);
@@ -2384,15 +2412,9 @@ describe('8. Bloqueo de Vehículos Ficticios en Producción y Aislamiento Demo (
       createdAt: serverTimestamp(),
     });
     await assertFails(localAssetBatch.commit());
-
-    // 3. En producción (demoModeEnabled ausente o false), escribir o leer /demoAuctions -> DENEGADO
-    await assertFails(
-      setDoc(doc(ownerDb, 'demoAuctions', 'demo_lot_1'), makeValidDemoDoc('demo_lot_1'))
-    );
-    await assertFails(getDoc(doc(anonDb, 'demoAuctions', 'demo_lot_1')));
   });
 
-  it('AUD3-04: prohíbe pujas y notificaciones reales sobre vehículos demo y sobre subastas heredadas house_autosubastas', async () => {
+  it('AUD3-04: prohíbe pujas y notificaciones reales sobre vehículos demo y sobre subastas heredadas ficticias', async () => {
     const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
     const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
 
@@ -2475,82 +2497,185 @@ describe('8. Bloqueo de Vehículos Ficticios en Producción y Aislamiento Demo (
     );
   });
 
-  it('AUD3-05: permite catálogo de demostración aislado en desarrollo/pruebas cuando el propietario activa demoModeEnabled=true (manteniendo pujas prohibidas)', async () => {
-    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
-    const delegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
-    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+  it('AUD3-05 (CORREGIDO): en producción NINGÚN usuario ni el propietario puede leer, crear, modificar o eliminar /demoAuctions ni habilitar demoModeEnabled; las subastas reales siguen funcionando', async () => {
     const anonDb = dbOf(testEnv.unauthenticatedContext());
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const delegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
 
-    // 1. Delegado NO puede activar demoModeEnabled -> DENEGADO
-    const delDemoBatch = writeBatch(delegatedDb);
-    delDemoBatch.set(
-      doc(delegatedDb, 'platformSettings', 'config'),
-      makePlatformSettings({
-        demoModeEnabled: true,
-        lastAuditLogId: 'log_cfg_del_demo',
-        updatedBy: 'delegatedAdmin',
-        updatedAt: serverTimestamp(),
-      })
-    );
-    delDemoBatch.set(doc(delegatedDb, 'auditLogs', 'log_cfg_del_demo'), {
-      id: 'log_cfg_del_demo',
-      actorId: 'delegatedAdmin',
-      actorName: 'Moderador',
-      actorRole: 'admin',
-      action: 'settings_updated',
-      targetType: 'platformSettings',
-      targetId: 'config',
-      summary: 'Intento de activar modo demo por delegado',
-      createdAt: serverTimestamp(),
+    // Sembrar un documento preexistente en /demoAuctions sin reglas para verificar bloqueo total de lectura, edición y borrado
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'demoAuctions', 'demo_preexisting'), {
+        ...makeValidDemoDoc('demo_preexisting'),
+        createdAt: Timestamp.fromMillis(nowFloorSecMs() - 60_000),
+        updatedAt: Timestamp.fromMillis(nowFloorSecMs() - 60_000),
+      });
     });
-    await assertFails(delDemoBatch.commit());
 
-    // 2. Propietario activa demoModeEnabled=true con auditoría vinculada -> PERMITIDO
-    const enableDemoBatch = writeBatch(ownerDb);
-    enableDemoBatch.set(
+    // 1. Producción: NINGÚN usuario (anónimo, autenticado, delegado ni propietario) puede leer (get o list) /demoAuctions
+    for (const db of [anonDb, bidderDb, delegatedDb, ownerDb]) {
+      await assertFails(getDoc(doc(db, 'demoAuctions', 'demo_preexisting')));
+      await assertFails(getDocs(collection(db, 'demoAuctions')));
+    }
+
+    // 2. Producción: NINGÚN usuario (ni el propietario) puede crear documentos en /demoAuctions
+    for (const db of [anonDb, bidderDb, delegatedDb, ownerDb]) {
+      await assertFails(
+        setDoc(doc(db, 'demoAuctions', 'demo_new_prod'), makeValidDemoDoc('demo_new_prod'))
+      );
+    }
+
+    // 3. Producción: NINGÚN usuario (ni el propietario) puede modificar ni eliminar documentos en /demoAuctions
+    for (const db of [anonDb, bidderDb, delegatedDb, ownerDb]) {
+      await assertFails(
+        updateDoc(doc(db, 'demoAuctions', 'demo_preexisting'), {
+          title: 'Intento de edición en producción',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(deleteDoc(doc(db, 'demoAuctions', 'demo_preexisting')));
+    }
+
+    // 4. Producción: ni el propietario ni un delegado pueden habilitar demoModeEnabled en /platformSettings/config
+    for (const [db, uid, roleName, val] of [
+      [ownerDb, 'ownerAdmin', 'Propietario', true],
+      [ownerDb, 'ownerAdmin', 'Propietario', false],
+      [delegatedDb, 'delegatedAdmin', 'Moderador', true],
+    ] as const) {
+      const logId = `log_cfg_demo_deny_${uid}_${String(val)}`;
+      const denyDemoSetting = writeBatch(db);
+      denyDemoSetting.set(
+        doc(db, 'platformSettings', 'config'),
+        makePlatformSettings({
+          demoModeEnabled: val,
+          lastAuditLogId: logId,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      denyDemoSetting.set(doc(db, 'auditLogs', logId), {
+        id: logId,
+        actorId: uid,
+        actorName: roleName,
+        actorRole: 'admin',
+        action: 'settings_updated',
+        targetType: 'platformSettings',
+        targetId: 'config',
+        summary: 'Intento de habilitar demoModeEnabled en producción',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(denyDemoSetting.commit());
+    }
+
+    // 5. Producción: las operaciones reales (actualización legítima de configuración y pujas en /auctions) siguen funcionando
+    const validCfgBatch = writeBatch(ownerDb);
+    validCfgBatch.set(
       doc(ownerDb, 'platformSettings', 'config'),
       makePlatformSettings({
-        demoModeEnabled: true,
-        lastAuditLogId: 'log_cfg_enable_demo',
+        minBidIncrementEur: 300,
+        lastAuditLogId: 'log_cfg_prod_ok_1',
         updatedBy: 'ownerAdmin',
         updatedAt: serverTimestamp(),
       })
     );
-    enableDemoBatch.set(doc(ownerDb, 'auditLogs', 'log_cfg_enable_demo'), {
-      id: 'log_cfg_enable_demo',
+    validCfgBatch.set(doc(ownerDb, 'auditLogs', 'log_cfg_prod_ok_1'), {
+      id: 'log_cfg_prod_ok_1',
       actorId: 'ownerAdmin',
       actorName: 'Propietario',
       actorRole: 'admin',
       action: 'settings_updated',
       targetType: 'platformSettings',
       targetId: 'config',
-      summary: 'Modo demo habilitado temporalmente en entorno de pruebas',
+      summary: 'Actualización legítima en producción sin campos demo',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(enableDemoBatch.commit());
+    await assertSucceeds(validCfgBatch.commit());
 
-    // 3. Con demoModeEnabled=true, propietario puede crear y visitantes leer en /demoAuctions
+    const lotSnap = await getDoc(doc(bidderDb, 'auctions', 'lot_active'));
+    const endsAt = lotSnap.data()!.endsAt as Timestamp;
+    const realBidBatch = writeBatch(bidderDb);
+    realBidBatch.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_prod_real_1'), {
+      id: 'bid_prod_real_1',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    realBidBatch.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_prod_real_1',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(realBidBatch, bidderDb, {
+      bidId: 'bid_prod_real_1',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSucceeds(realBidBatch.commit());
+  });
+
+  it('AUD4-01 (Desarrollo — firestore.dev.rules): el catálogo de demostración funciona en el proyecto Firebase de desarrollo manteniendo pujas y privados bloqueados', async () => {
+    const devOwnerDb = dbOf(devAuthCtx('ownerAdmin', OWNER_EMAIL));
+    const devDelegatedDb = dbOf(devAuthCtx('delegatedAdmin', 'mod@autosubastas.es'));
+    const devBidderDb = dbOf(devAuthCtx('bidder1', 'bidder1@autosubastas.es'));
+    const devAnonDb = dbOf(devTestEnv.unauthenticatedContext());
+
+    // 1. Propietario crea documento demo válido en el proyecto de desarrollo -> PERMITIDO
     await assertSucceeds(
-      setDoc(doc(ownerDb, 'demoAuctions', 'demo_lot_1'), makeValidDemoDoc('demo_lot_1'))
-    );
-    await assertSucceeds(getDoc(doc(anonDb, 'demoAuctions', 'demo_lot_1')));
-
-    // 4. Delegado NO puede escribir en /demoAuctions
-    await assertFails(
-      setDoc(doc(delegatedDb, 'demoAuctions', 'demo_lot_2'), makeValidDemoDoc('demo_lot_2'))
+      setDoc(doc(devOwnerDb, 'demoAuctions', 'demo_dev_1'), makeValidDemoDoc('demo_dev_1'))
     );
 
-    // 5. Incluso con demoModeEnabled=true, las pujas en /demoAuctions siguen permanentemente bloqueadas
+    // 2. Visitante y usuario autenticado leen (get y list) /demoAuctions en desarrollo -> PERMITIDO
+    await assertSucceeds(getDoc(doc(devAnonDb, 'demoAuctions', 'demo_dev_1')));
+    await assertSucceeds(getDocs(collection(devAnonDb, 'demoAuctions')));
+    await assertSucceeds(getDoc(doc(devBidderDb, 'demoAuctions', 'demo_dev_1')));
+
+    // 3. Propietario puede actualizar y eliminar documentos demo en el proyecto de desarrollo -> PERMITIDO
+    await assertSucceeds(
+      setDoc(doc(devOwnerDb, 'demoAuctions', 'demo_dev_1'), {
+        ...makeValidDemoDoc('demo_dev_1'),
+        title: '1973 Porsche 911 Carrera 2.7 RS (Demo Actualizado)',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 4. Un delegado o usuario normal NO puede escribir ni borrar en /demoAuctions ni siquiera en desarrollo -> DENEGADO
     await assertFails(
-      setDoc(doc(bidderDb, 'demoAuctions', 'demo_lot_1', 'bids', 'bid_demo_blocked'), {
-        id: 'bid_demo_blocked',
-        auctionId: 'demo_lot_1',
+      setDoc(doc(devDelegatedDb, 'demoAuctions', 'demo_dev_2'), makeValidDemoDoc('demo_dev_2'))
+    );
+    await assertFails(deleteDoc(doc(devBidderDb, 'demoAuctions', 'demo_dev_1')));
+
+    // 5. Incluso en desarrollo, /demoAuctions/*/bids y /demoAuctions/*/private siguen permanentemente bloqueados
+    await assertFails(
+      setDoc(doc(devBidderDb, 'demoAuctions', 'demo_dev_1', 'bids', 'bid_demo_dev_1'), {
+        id: 'bid_demo_dev_1',
+        auctionId: 'demo_dev_1',
         bidderId: 'bidder1',
         bidderName: 'Pujador 1',
         amount: 146000,
         createdAt: serverTimestamp(),
       })
     );
+    await assertFails(
+      setDoc(doc(devOwnerDb, 'demoAuctions', 'demo_dev_1', 'private', 'details'), {
+        auctionId: 'demo_dev_1',
+        sellerId: 'demo_catalog_dev',
+        reservePrice: 160000,
+      })
+    );
+
+    // 6. Propietario limpia el documento demo en el proyecto de desarrollo -> PERMITIDO
+    await assertSucceeds(deleteDoc(doc(devOwnerDb, 'demoAuctions', 'demo_dev_1')));
   });
 });
+
 

@@ -264,7 +264,6 @@
         "featuredListingsEnabled": { "type": "boolean" },
         "promotedListingsEnabled": { "type": "boolean" },
         "proAccountsEnabled": { "type": "boolean" },
-        "demoModeEnabled": { "type": "boolean", "description": "Solo para desarrollo/pruebas; desactivado por defecto en producción." },
         "lastAuditLogId": { "type": "string", "maxLength": 128, "pattern": "^log_cfg_[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "maxLength": 128 }
@@ -389,7 +388,7 @@
     },
     "/demoAuctions/{demoId}": {
       "schema": { "$ref": "#/entities/DemoAuction" },
-      "description": "Catálogo ficticio de desarrollo/pruebas aislado de /auctions; bloqueado en producción salvo demoModeEnabled==true, sin pujas ni notificaciones."
+      "description": "Catálogo ficticio aislado de /auctions: DENEGADO incondicionalmente en producción (firestore.rules -> allow read, write: if false) y habilitado únicamente en el proyecto Firebase Spark de desarrollo (firestore.dev.rules), siempre sin pujas ni datos privados."
     }
   }
 }

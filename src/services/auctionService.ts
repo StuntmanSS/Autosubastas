@@ -19,7 +19,12 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { SHOWCASE_AUCTIONS } from '../data/showcaseCatalog';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  db,
+  FIREBASE_RUNTIME_CONFIG,
+  handleFirestoreError,
+  OperationType,
+} from '../lib/firebase';
 import {
   formatPublicBidderName,
   generateSafeId,
@@ -236,6 +241,83 @@ export function isDemoCatalogEnvironmentEnabled(): boolean {
   return Boolean(import.meta.env.DEV || import.meta.env.MODE === 'test');
 }
 
+export function isDedicatedDevFirebaseProject(): boolean {
+  return isDemoCatalogEnvironmentEnabled() && FIREBASE_RUNTIME_CONFIG.isDedicatedDevProject;
+}
+
+function mapDemoDocToAuction(data: Record<string, unknown>, id: string): Auction {
+  const coverImage = typeof data.coverImage === 'string' ? data.coverImage : '';
+  return {
+    id,
+    slug: typeof data.slug === 'string' ? data.slug : id,
+    title: typeof data.title === 'string' ? data.title : 'Vehículo de demostración',
+    make: typeof data.make === 'string' ? data.make : '',
+    model: typeof data.model === 'string' ? data.model : '',
+    year: typeof data.year === 'number' ? data.year : 2000,
+    mileageKm: typeof data.mileageKm === 'number' ? data.mileageKm : 0,
+    category: (data.category as VehicleCategory) || 'clasico',
+    fuel: typeof data.fuel === 'string' ? data.fuel : 'Gasolina',
+    transmission: typeof data.transmission === 'string' ? data.transmission : 'Manual',
+    powerHp: typeof data.powerHp === 'number' ? data.powerHp : 150,
+    exteriorColor: typeof data.exteriorColor === 'string' ? data.exteriorColor : '',
+    location: typeof data.location === 'string' ? data.location : 'Madrid',
+    province: typeof data.province === 'string' ? data.province : 'Madrid',
+    description: typeof data.description === 'string' ? data.description : '',
+    highlights: [],
+    coverImage,
+    galleryImages: coverImage ? [coverImage] : [],
+    youtubeVideoId: '',
+    itvStatus: (data.itvStatus as ItvStatus) || 'desconocido',
+    mechanicalStatus: (data.mechanicalStatus as MechanicalStatus) || 'desconocido',
+    engineStartStatus: (data.engineStartStatus as EngineStartStatus) || 'no_comprobado',
+    drivableStatus: (data.drivableStatus as DrivableStatus) || 'no_comprobado',
+    pickupCondition: (data.pickupCondition as PickupCondition) || 'acordar',
+    conditionNotes: typeof data.conditionNotes === 'string' ? data.conditionNotes : '',
+    sellerDeclarationAccepted: true,
+    sellerDeclarationUserId: 'demo_catalog_dev',
+    version: 1,
+    previousVersionId: '',
+    sellerId: 'demo_catalog_dev',
+    sellerName: typeof data.sellerName === 'string' ? data.sellerName : 'Catálogo Demo',
+    startingPrice: typeof data.startingPrice === 'number' ? data.startingPrice : 1000,
+    minIncrement: typeof data.minIncrement === 'number' ? data.minIncrement : 250,
+    currentBid: 0,
+    bidCount: 0,
+    highestBidderId: '',
+    highestBidderName: '',
+    lastBidId: '',
+    hasReserve: false,
+    reserveMet: false,
+    status: 'active',
+    featured: Boolean(data.featured),
+    promoted: false,
+    startsAt: (data.startsAt as Timestamp) || new Date(),
+    endsAt: (data.endsAt as Timestamp) || new Date(Date.now() + 86400_000),
+    createdAt: (data.createdAt as Timestamp) || null,
+    updatedAt: (data.updatedAt as Timestamp) || null,
+    isDemo: true,
+    isShowcasePreview: true,
+  };
+}
+
+/**
+ * Lee /demoAuctions ÚNICAMENTE cuando la app corre en desarrollo conectada a un
+ * proyecto Firebase Spark independiente de desarrollo (`firestore.dev.rules`).
+ * En producción devuelve siempre [] sin consultar /demoAuctions.
+ */
+export async function listDevDemoAuctions(maxItems = 24): Promise<Auction[]> {
+  if (!isDedicatedDevFirebaseProject()) {
+    return [];
+  }
+  try {
+    const snap = await getDocs(query(collection(db, 'demoAuctions'), limit(maxItems)));
+    return snap.docs.map((d) => mapDemoDocToAuction(d.data() as Record<string, unknown>, d.id));
+  } catch (error) {
+    console.warn('No se pudo leer /demoAuctions en el proyecto de desarrollo:', error);
+    return [];
+  }
+}
+
 export async function findAuctionBySlugOrId(slugOrId: string): Promise<Auction | null> {
   const clean = slugOrId.trim();
   if (!clean) return null;
@@ -267,6 +349,26 @@ export async function findAuctionBySlugOrId(slugOrId: string): Promise<Auction |
   }
 
   // 3. Catálogo de demostración estrictamente limitado a entorno de desarrollo o pruebas
+  if (isDedicatedDevFirebaseProject()) {
+    try {
+      if (VALIDATION_LIMITS.ID_PATTERN.test(clean)) {
+        const directDemo = await getDoc(doc(db, 'demoAuctions', clean));
+        if (directDemo.exists()) {
+          return mapDemoDocToAuction(directDemo.data() as Record<string, unknown>, directDemo.id);
+        }
+      }
+      const demoBySlug = await getDocs(
+        query(collection(db, 'demoAuctions'), where('slug', '==', clean), limit(1))
+      );
+      if (!demoBySlug.empty) {
+        const first = demoBySlug.docs[0];
+        return mapDemoDocToAuction(first.data() as Record<string, unknown>, first.id);
+      }
+    } catch {
+      // Continuar con vista previa local en desarrollo
+    }
+  }
+
   if (isDemoCatalogEnvironmentEnabled()) {
     const preview = SHOWCASE_AUCTIONS.find(
       (s) => s.auction.id === clean || s.auction.slug === clean
@@ -1646,10 +1748,9 @@ export async function savePlatformSettings(
 }
 
 /**
- * Acción restringida EXCLUSIVAMENTE a entornos de desarrollo/pruebas y al propietario.
- * Nunca escribe vehículos ficticios en la colección real /auctions ni crea pujas o
- * notificaciones reales: los almacena aislados en /demoAuctions únicamente cuando
- * platformSettings/config.demoModeEnabled == true en Firestore.
+ * Acción restringida EXCLUSIVAMENTE al proyecto Firebase Spark independiente de desarrollo
+ * (`firestore.dev.rules`) y al propietario. En producción, `firestore.rules` deniega
+ * incondicionalmente cualquier lectura o escritura sobre `/demoAuctions`.
  */
 export async function seedInitialShowcaseCatalog(adminUser: User, _adminName: string): Promise<number> {
   if (!isDemoCatalogEnvironmentEnabled()) {
@@ -1657,19 +1758,14 @@ export async function seedInitialShowcaseCatalog(adminUser: User, _adminName: st
       'La carga del catálogo ficticio de demostración está bloqueada en producción.'
     );
   }
-  if (!isOwnerAdminUser(adminUser)) {
+  if (!isDedicatedDevFirebaseProject()) {
     throw new Error(
-      'Solo el administrador propietario puede gestionar el catálogo de demostración en desarrollo.'
+      'Configura un proyecto Firebase Spark de desarrollo independiente (VITE_FIREBASE_DEV_*) con firestore.dev.rules; el proyecto de producción bloquea /demoAuctions incondicionalmente.'
     );
   }
-
-  const settingsSnap = await getDoc(doc(db, 'platformSettings', 'config'));
-  const demoModeEnabled =
-    settingsSnap.exists() && settingsSnap.data()?.demoModeEnabled === true;
-
-  if (!demoModeEnabled) {
+  if (!isOwnerAdminUser(adminUser)) {
     throw new Error(
-      'Firestore bloquea el catálogo de demostración salvo que platformSettings/config.demoModeEnabled esté activo en entorno de pruebas.'
+      'Solo el administrador propietario puede gestionar el catálogo de demostración en el proyecto de desarrollo.'
     );
   }
 

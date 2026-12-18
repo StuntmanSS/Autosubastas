@@ -14,7 +14,8 @@
    - Si el propietario suspende a un administrador delegado (`status: 'suspended'`), este pierde inmediatamente todos sus privilegios y no puede auto-reactivarse ni gestionar a otros administradores.
 2. **Configuración global exclusiva del propietario (`/platformSettings/config`)**:
    - `create` y `update` requieren estrictamente `isOwnerAdmin()` y registro atómico obligatorio en `/auditLogs/{lastAuditLogId}`.
-   - Los administradores delegados solo tienen lectura y reciben `PERMISSION_DENIED` al intentar alterar cualquier parámetro global (`requireAdminApproval`, anti-sniping, comisiones, `demoModeEnabled`, etc.).
+   - Los administradores delegados solo tienen lectura y reciben `PERMISSION_DENIED` al intentar alterar cualquier parámetro global (`requireAdminApproval`, anti-sniping, comisiones, etc.).
+   - No existe ningún campo ni interruptor `demoModeEnabled` en `/platformSettings/config`: cualquier escritura que incluya ese campo (incluso desde el propietario) es rechazada por `hasOnly(...)` con `PERMISSION_DENIED`.
 3. **Inmutabilidad completa del ciclo de vida de los anuncios (`/auctions/{auctionId}`)**:
    - `draft` (borrador): únicamente visible para el vendedor y administración; el vendedor puede editar datos del vehículo, estado mecánico, ITV, condiciones de recogida, vídeo de YouTube, fotografías y reserva privada.
    - `pending_review` (pendiente de revisión): el anuncio, `/auctions/{auctionId}/private/details` y `/auctionMedia` quedan completamente congelados. El envío a revisión exige `sellerDeclarationAccepted == true`, `sellerDeclarationUserId == sellerId`, `sellerDeclarationAt == request.time` y auditoría `log_sub_${auctionId}`.
@@ -26,11 +27,14 @@
    - **Actualización (`update`)**: prohibida siempre (`allow update: if false;`) para cualquier usuario o administrador.
    - **Borrado (`delete`)**: permitido únicamente al vendedor verificado y activo propietario (`ownerId == request.auth.uid`) cuando la subasta aún no existe (`!exists(/auctions/{auctionId})`) o sigue en estado `draft` perteneciente al mismo vendedor. **Prohibido en `pending_review`, `active`, `ended_sold`, `ended_no_sale`, `rejected` y `cancelled`, tanto para vendedores como para administradores (delegados y propietario).**
    - **Lectura (`get`)**: pública solo si la subasta está en `active`, `ended_sold` o `ended_no_sale`; restringida al propietario o admin en el resto de estados. `list` siempre denegado (`false`).
-5. **Aislamiento total de vehículos ficticios / catálogo de demostración**:
-   - La colección real `/auctions` prohíbe `sellerId == 'house_autosubastas'` y rutas locales de activos de demostración (`/src/assets/images/...`), aceptando únicamente vendedores reales autenticados y URLs `https://` o `media://`.
-   - Como defensa en profundidad frente a datos heredados, `/auctions.update` (pujas), `/auctions/{id}/bids.create` y `/users/{uid}/notifications.create` rechazan operaciones sobre cualquier subasta con `sellerId == 'house_autosubastas'`.
-   - El catálogo de demostración para desarrollo/pruebas se aísla en `/demoAuctions/{demoId}` y está bloqueado por defecto en producción: `isDemoModeEnabled()` exige explícitamente `platformSettings/config.demoModeEnabled == true` (por defecto `false`/ausente).
-   - Solo `isOwnerAdmin()` puede escribir en `/demoAuctions/{demoId}` cuando `demoModeEnabled == true`, validado por `isValidDemoAuction()`. Las subcolecciones `/demoAuctions/{demoId}/bids/{bidId}` y `/demoAuctions/{demoId}/private/{docId}` tienen `allow read, write: if false;` de forma permanente: nunca se admiten pujas reales ni datos privados sobre vehículos demo.
+5. **Separación estructural entre producción y desarrollo para vehículos ficticios (`/demoAuctions`)**:
+   - **Proyecto Firebase Spark de Producción (`firestore.rules`)**:
+     - `match /demoAuctions/{demoId}` y todas sus subcolecciones tienen `allow read, write: if false;` incondicional. Ningún usuario ni administrador (incluido el propietario) puede leer, crear, modificar o eliminar `/demoAuctions`.
+     - Eliminado `demoModeEnabled` de `/platformSettings/config`: ningún administrador puede habilitar el modo demo en producción.
+     - La colección real `/auctions` prohíbe vendedores ficticios (`house_autosubastas`, `demo_catalog_dev`) y rutas locales `/src/assets/images/...`, aceptando únicamente vendedores reales autenticados y URLs `https://` o `media://`. Además, `/auctions.update` (pujas), `/auctions/{id}/bids.create` y `/users/{uid}/notifications.create` bloquean cualquier operación sobre subastas con `sellerId in ['house_autosubastas', 'demo_catalog_dev']`.
+   - **Proyecto Firebase Spark de Desarrollo independiente (`firestore.dev.rules` + `firebase.dev.json`)**:
+     - Mantiene exactamente las mismas reglas endurecidas en todas las colecciones reales.
+     - Habilita `/demoAuctions/{demoId}` únicamente en ese proyecto independiente (lectura del catálogo demo y escritura restringida a `isOwnerAdmin()` con `isValidDemoAuction()`), manteniendo `/demoAuctions/{demoId}/bids` y `/demoAuctions/{demoId}/private` siempre en `allow read, write: if false;`.
 6. **Reserva automática (`reserveMet`), anti-sniping exacto y cierre bajo demanda**:
    - `computeExpectedReserveMet()` verifica `reserveMet` frente a `/auctions/{id}/private/details` dentro de la transacción atómica de puja y en el cierre.
    - `isValidBidEndsAt()` verifica la extensión anti-sniping exacta basada exclusivamente en `request.time`.
@@ -41,9 +45,9 @@
    - Campos enumerados obligatorios (`itvStatus`, `mechanicalStatus`, `engineStartStatus`, `drivableStatus`, `pickupCondition`) y `conditionNotes` (<= 2000 caracteres).
    - `youtubeVideoId` opcional validado con `^[a-zA-Z0-9_-]{11}$` (o vacío), bloqueando HTML, `<iframe>` y dominios ajenos.
 
-## 3. Suite de Pruebas (`firestore.rules.test.ts`)
+## 3. Suite de Pruebas (`firestore.rules.test.ts` y pruebas unitarias)
 
-La suite cubre 8 bloques de pruebas en `firestore.rules.test.ts`:
+La suite de Firestore Rules cubre 8 bloques en `firestore.rules.test.ts` evaluando tanto `firestore.rules` (producción) como `firestore.dev.rules` (desarrollo):
 1. Ataques críticos base (`DD-01` a `DD-12`).
 2. Jerarquía de administradores y configuración global exclusiva del propietario (`S2-01` a `S2-05`).
 3. Auditoría obligatoria y bloqueo de registros fabricados (`S2-06` a `S2-09`).
@@ -51,10 +55,11 @@ La suite cubre 8 bloques de pruebas en `firestore.rules.test.ts`:
 5. Fotografías `/auctionMedia`, correspondencia MIME e inmutabilidad estricta en creación, edición y borrado (`S2-10`, `S2-11`, `AUD3-01`, `AUD3-02`).
 6. Cierre de subastas, concurrencia y estados terminales (`S2-12`).
 7. Inmutabilidad completa de anuncios, instantánea `/snapshots/approved`, versionado tras rechazo y validación de YouTube (`IMM-01` a `IMM-05`).
-8. Aislamiento del catálogo de demostración y bloqueo de vehículos ficticios en producción (`AUD3-03`, `AUD3-04`, `AUD3-05`).
+8. Separación real entre producción y desarrollo para `/demoAuctions`: denegación total en producción (lectura, alta, edición, borrado e intento del propietario de habilitar `demoModeEnabled`), bloqueo en colecciones reales y funcionamiento aislado en el proyecto de desarrollo (`AUD3-03`, `AUD3-04`, `AUD3-05`, `AUD4-01`).
 
-Ejecución reproducible con Emulador de Firestore (requiere Node.js 20+ y Java 21+):
+Ejecución reproducible (Node.js 20+ y Java 21+ para el emulador):
 ```bash
 npm run lint:rules
+npx vitest run src/lib/youtube.test.ts src/lib/firebaseEnv.test.ts
 npm run test:rules
 ```
