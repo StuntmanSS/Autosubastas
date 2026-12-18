@@ -45,7 +45,35 @@
    - Campos enumerados obligatorios (`itvStatus`, `mechanicalStatus`, `engineStartStatus`, `drivableStatus`, `pickupCondition`) y `conditionNotes` (<= 2000 caracteres).
    - `youtubeVideoId` opcional validado con `^[a-zA-Z0-9_-]{11}$` (o vacío), bloqueando HTML, `<iframe>` y dominios ajenos.
 
-## 3. Suite de Pruebas (`firestore.rules.test.ts` y pruebas unitarias)
+## 3. Configuración de Alias de Firebase (`.firebaserc`) y Despliegue de Reglas
+
+El repositorio incluye la plantilla `.firebaserc.example` sin identificadores reales ni credenciales. El archivo real `.firebaserc` no se sube al repositorio (`.gitignore`) y debe crearse localmente para vincular cada alias a su proyecto Firebase Spark independiente:
+
+1. Copia la plantilla y sustituye cada marcador por el `projectId` real de tus dos proyectos Firebase Spark gratuitos:
+   ```bash
+   cp .firebaserc.example .firebaserc
+   ```
+   Alternativamente, puedes asociar los alias de forma interactiva con Firebase CLI:
+   ```bash
+   firebase use --add   # selecciona tu proyecto de producción y asigna el alias "production"
+   firebase use --add   # selecciona tu proyecto de desarrollo y asigna el alias "development"
+   ```
+2. Verificación de archivos de configuración y comandos de despliegue (`package.json`):
+   - **Producción (`firebase.json` -> `firestore.rules`)**:
+     ```bash
+     npm run deploy:rules:prod
+     # Ejecuta: firebase deploy --only firestore:rules --config firebase.json --project production
+     ```
+   - **Desarrollo (`firebase.dev.json` -> `firestore.dev.rules`)**:
+     ```bash
+     npm run deploy:rules:dev
+     # Ejecuta: firebase deploy --only firestore:rules --config firebase.dev.json --project development
+     ```
+3. Variables de entorno locales (`.env.local` a partir de `.env.example`):
+   - `npm run dev` exige las variables `VITE_FIREBASE_DEV_*` apuntando a un `projectId` distinto del de producción; si faltan o coinciden con producción, la inicialización de Firebase se detiene de forma segura sin conectarse nunca a producción.
+   - `npm run build` utiliza exclusivamente la configuración de producción e ignora `VITE_FIREBASE_DEV_*`.
+
+## 4. Suite de Pruebas (`firestore.rules.test.ts` y pruebas unitarias)
 
 La suite de Firestore Rules cubre 8 bloques en `firestore.rules.test.ts` evaluando tanto `firestore.rules` (producción) como `firestore.dev.rules` (desarrollo):
 1. Ataques críticos base (`DD-01` a `DD-12`).
@@ -60,6 +88,7 @@ La suite de Firestore Rules cubre 8 bloques en `firestore.rules.test.ts` evaluan
 Ejecución reproducible (Node.js 20+ y Java 21+ para el emulador):
 ```bash
 npm run lint:rules
-npx vitest run src/lib/youtube.test.ts src/lib/firebaseEnv.test.ts
+npx vitest run src/lib/youtube.test.ts src/lib/firebaseEnv.test.ts src/lib/vehicleConditions.test.ts
 npm run test:rules
 ```
+

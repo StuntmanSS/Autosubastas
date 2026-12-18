@@ -136,7 +136,7 @@ export interface Auction {
   mechanicalStatus: MechanicalStatus;
   engineStartStatus: EngineStartStatus;
   drivableStatus: DrivableStatus;
-  pickupCondition: PickupCondition;
+  pickupCondition?: PickupCondition;
   conditionNotes?: string;
   // Declaración veraz obligatoria del vendedor (congelada al enviar a revisión)
   sellerDeclarationAccepted: boolean;

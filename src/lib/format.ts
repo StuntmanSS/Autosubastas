@@ -75,17 +75,29 @@ export const DRIVABLE_STATUS_SHORT_LABELS: Record<DrivableStatus, string> = {
   no_comprobado: 'Desplazamiento no comprobado',
 };
 
+export type ResolvedPickupCondition = PickupCondition | 'no_especificado';
+
 export const PICKUP_CONDITION_LABELS: Record<PickupCondition, string> = {
   comprador: 'Recogida y transporte a cargo del comprador',
   entrega_vendedor: 'Posibilidad de entrega por parte del vendedor',
   acordar: 'Transporte a acordar con el vendedor',
 };
 
-export const PICKUP_CONDITION_SHORT_LABELS: Record<PickupCondition, string> = {
+export const PICKUP_CONDITION_DISPLAY_LABELS: Record<ResolvedPickupCondition, string> = {
+  ...PICKUP_CONDITION_LABELS,
+  no_especificado: 'Condiciones de transporte no especificadas',
+};
+
+export const PICKUP_CONDITION_SHORT_LABELS: Record<ResolvedPickupCondition, string> = {
   comprador: 'Recogida: comprador',
   entrega_vendedor: 'Entrega por vendedor',
   acordar: 'Transporte a acordar',
+  no_especificado: 'Transporte no especificado',
 };
+
+export function isValidPickupCondition(value: unknown): value is PickupCondition {
+  return typeof value === 'string' && value in PICKUP_CONDITION_LABELS;
+}
 
 export function resolveItvStatus(value?: ItvStatus | null): ItvStatus {
   if (value && value in ITV_STATUS_LABELS) return value;
@@ -107,14 +119,22 @@ export function resolveDrivableStatus(value?: DrivableStatus | null): DrivableSt
   return 'no_comprobado';
 }
 
-export function resolvePickupCondition(value?: PickupCondition | null): PickupCondition {
-  if (value && value in PICKUP_CONDITION_LABELS) return value;
-  return 'comprador';
+export function resolvePickupCondition(
+  value?: PickupCondition | string | null
+): ResolvedPickupCondition {
+  if (isValidPickupCondition(value)) return value;
+  return 'no_especificado';
+}
+
+export function getPickupConditionLabel(value?: PickupCondition | string | null): string {
+  return PICKUP_CONDITION_DISPLAY_LABELS[resolvePickupCondition(value)];
 }
 
 export interface VehicleTransportSummary {
   drivableStatus: DrivableStatus;
-  pickupCondition: PickupCondition;
+  pickupCondition: ResolvedPickupCondition;
+  /** True solo cuando existe una modalidad de recogida confirmada en el documento. */
+  pickupSpecified: boolean;
   /** True EXCLUSIVAMENTE cuando drivableStatus === 'no_se_desplaza'. Jamás se deduce por ITV ni por no_comprobado. */
   requiresTransport: boolean;
   drivableCompactLabel: string;
@@ -125,18 +145,19 @@ export interface VehicleTransportSummary {
 
 export function getVehicleTransportSummary(input: {
   drivableStatus?: DrivableStatus | null;
-  pickupCondition?: PickupCondition | null;
+  pickupCondition?: PickupCondition | string | null;
 }): VehicleTransportSummary {
   const drivableStatus = resolveDrivableStatus(input.drivableStatus);
   const pickupCondition = resolvePickupCondition(input.pickupCondition);
   return {
     drivableStatus,
     pickupCondition,
+    pickupSpecified: pickupCondition !== 'no_especificado',
     requiresTransport: drivableStatus === 'no_se_desplaza',
     drivableCompactLabel: DRIVABLE_STATUS_SHORT_LABELS[drivableStatus],
     drivableFullLabel: DRIVABLE_STATUS_LABELS[drivableStatus],
     pickupCompactLabel: PICKUP_CONDITION_SHORT_LABELS[pickupCondition],
-    pickupFullLabel: PICKUP_CONDITION_LABELS[pickupCondition],
+    pickupFullLabel: PICKUP_CONDITION_DISPLAY_LABELS[pickupCondition],
   };
 }
 

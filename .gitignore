@@ -6,5 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+.firebaserc
+!.firebaserc.example
 *.zip
+
 

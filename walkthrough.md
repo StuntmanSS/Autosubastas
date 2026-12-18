@@ -20,5 +20,8 @@ Resumen consolidado tras la cuarta ronda de auditoría de AutoSubastas, mantenie
 - **Vector**: El administrador propietario intenta escribir `demoModeEnabled: true` (o `false`) en `/platformSettings/config` mediante un batch con registro de auditoría `settings_updated`.
 - **Resultado en `firestore.rules`**: `isValidPlatformSettings()` utiliza `data.keys().hasOnly([...])` sin `demoModeEnabled` -> `PERMISSION_DENIED`.
 
-### 3. Separación real en dos proyectos Firebase Spark independientes
+### 3. Separación real en dos proyectos Firebase Spark independientes y alias `.firebaserc`
 - **Vector**: En un proyecto Firebase Spark independiente de desarrollo configurado con `firestore.dev.rules` y `VITE_FIREBASE_DEV_*` (con `projectId` distinto al de producción), el propietario crea/edita/borra documentos válidos en `/demoAuctions` y los visitantes los leen, mientras `/demoAuctions/*/bids` y `/demoAuctions/*/private` siguen bloqueados (`false`). En builds de producción (`import.meta.env.PROD`), `resolveFirebaseRuntimeSelection()` ignora siempre `VITE_FIREBASE_DEV_*` y conecta exclusivamente al proyecto de producción.
+- **Alias de despliegue**: Crea `.firebaserc` localmente a partir de `.firebaserc.example` (sin subir credenciales reales al repositorio) o mediante `firebase use --add` asignando `production` y `development`, y despliega con `npm run deploy:rules:prod` (`firebase.json` -> `firestore.rules`) y `npm run deploy:rules:dev` (`firebase.dev.json` -> `firestore.dev.rules`).
+- **Compatibilidad de documentos antiguos (`pickupCondition`)**: Los documentos históricos sin `pickupCondition` se resuelven de forma uniforme como estado neutro (`no_especificado` -> «Condiciones de transporte no especificadas» / «Transporte no especificado»), sin atribuir automáticamente el transporte al comprador ni al vendedor y manteniendo diferenciadas las tres modalidades confirmadas (`comprador`, `entrega_vendedor`, `acordar`).
+

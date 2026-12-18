@@ -29,6 +29,7 @@ import {
   formatPublicBidderName,
   generateSafeId,
   generateSlug,
+  isValidPickupCondition,
   toDate,
 } from '../lib/format';
 import {
@@ -271,7 +272,9 @@ function mapDemoDocToAuction(data: Record<string, unknown>, id: string): Auction
     mechanicalStatus: (data.mechanicalStatus as MechanicalStatus) || 'desconocido',
     engineStartStatus: (data.engineStartStatus as EngineStartStatus) || 'no_comprobado',
     drivableStatus: (data.drivableStatus as DrivableStatus) || 'no_comprobado',
-    pickupCondition: (data.pickupCondition as PickupCondition) || 'acordar',
+    pickupCondition: isValidPickupCondition(data.pickupCondition)
+      ? data.pickupCondition
+      : undefined,
     conditionNotes: typeof data.conditionNotes === 'string' ? data.conditionNotes : '',
     sellerDeclarationAccepted: true,
     sellerDeclarationUserId: 'demo_catalog_dev',
@@ -827,7 +830,14 @@ function buildSnapshotPayloadFromAuction(
     mechanicalStatus: auction.mechanicalStatus || 'desconocido',
     engineStartStatus: auction.engineStartStatus || 'no_comprobado',
     drivableStatus: auction.drivableStatus || 'no_comprobado',
-    pickupCondition: auction.pickupCondition || 'comprador',
+    pickupCondition: (() => {
+      if (!isValidPickupCondition(auction.pickupCondition)) {
+        throw new Error(
+          'El anuncio no tiene definidas las condiciones de recogida y transporte y no puede aprobarse sin completar este campo.'
+        );
+      }
+      return auction.pickupCondition;
+    })(),
     conditionNotes: auction.conditionNotes || '',
     startingPrice: auction.startingPrice,
     minIncrement: auction.minIncrement,

@@ -11,9 +11,12 @@ import {
   ENGINE_START_LABELS,
   ITV_STATUS_LABELS,
   MECHANICAL_STATUS_LABELS,
+  PICKUP_CONDITION_DISPLAY_LABELS,
   PICKUP_CONDITION_LABELS,
   PICKUP_CONDITION_SHORT_LABELS,
+  getPickupConditionLabel,
   getVehicleTransportSummary,
+  resolvePickupCondition,
 } from './format';
 import type {
   Auction,
@@ -320,6 +323,65 @@ describe('Visibilidad y coherencia de condiciones de desplazamiento y transporte
       expect(panelHtml).toContain(PICKUP_CONDITION_SHORT_LABELS[mode]);
       // Verifica que el bloque de condiciones no oculta elementos en móvil con clases CSS "hidden"
       expect(panelHtml).not.toMatch(/class="[^"]*\bhidden\b[^"]*"/);
+    }
+  });
+
+  it('7. Vehículos antiguos sin pickupCondition (undefined, null o vacío): muestran estado neutro explícito sin atribuir responsabilidad al comprador ni al vendedor', () => {
+    const legacyInputs: Array<PickupCondition | string | null | undefined> = [
+      undefined,
+      null,
+      '',
+      'valor_desconocido',
+    ];
+
+    for (const rawPickup of legacyInputs) {
+      expect(resolvePickupCondition(rawPickup)).toBe('no_especificado');
+      expect(getPickupConditionLabel(rawPickup)).toBe(
+        'Condiciones de transporte no especificadas'
+      );
+
+      const summary = getVehicleTransportSummary({
+        drivableStatus: 'se_desplaza',
+        pickupCondition: rawPickup,
+      });
+      expect(summary.pickupCondition).toBe('no_especificado');
+      expect(summary.pickupSpecified).toBe(false);
+      expect(summary.pickupCompactLabel).toBe('Transporte no especificado');
+      expect(summary.pickupFullLabel).toBe(
+        PICKUP_CONDITION_DISPLAY_LABELS.no_especificado
+      );
+
+      const legacyAuction = buildAuctionFixture({
+        drivableStatus: 'se_desplaza',
+        pickupCondition: undefined,
+      });
+
+      const cardHtml = renderToStaticMarkup(
+        React.createElement(VehicleConditionCompactLabels, {
+          itvStatus: legacyAuction.itvStatus,
+          mechanicalStatus: legacyAuction.mechanicalStatus,
+          drivableStatus: legacyAuction.drivableStatus,
+          pickupCondition: legacyAuction.pickupCondition,
+          compact: true,
+        })
+      );
+
+      const panelHtml = renderToStaticMarkup(
+        React.createElement(VehicleConditionPanel, { auction: legacyAuction })
+      );
+
+      // Etiqueta neutra visible y coherente entre tarjeta y ficha
+      expect(cardHtml).toContain('Transporte no especificado');
+      expect(panelHtml).toContain('Condiciones de transporte no especificadas');
+      expect(panelHtml).toContain('Transporte no especificado');
+
+      // Nunca atribuye automáticamente comprador, vendedor ni acuerdo
+      expect(cardHtml).not.toContain(PICKUP_CONDITION_SHORT_LABELS.comprador);
+      expect(cardHtml).not.toContain(PICKUP_CONDITION_SHORT_LABELS.entrega_vendedor);
+      expect(cardHtml).not.toContain(PICKUP_CONDITION_SHORT_LABELS.acordar);
+      expect(panelHtml).not.toContain(PICKUP_CONDITION_LABELS.comprador);
+      expect(panelHtml).not.toContain(PICKUP_CONDITION_LABELS.entrega_vendedor);
+      expect(panelHtml).not.toContain(PICKUP_CONDITION_LABELS.acordar);
     }
   });
 });

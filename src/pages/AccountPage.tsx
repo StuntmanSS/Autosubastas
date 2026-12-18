@@ -14,13 +14,12 @@ import { VehicleImage } from '../components/VehicleImage';
 import { useAuth } from '../context/AuthContext';
 import {
   DRIVABLE_STATUS_LABELS,
-  PICKUP_CONDITION_LABELS,
   STATUS_LABELS,
   formatCurrencyEur,
   formatDateTimeEs,
   getEffectiveStatusLabel,
+  getPickupConditionLabel,
   resolveDrivableStatus,
-  resolvePickupCondition,
 } from '../lib/format';
 import {
   loadUserDashboardData,
@@ -388,7 +387,7 @@ export const AccountPage: React.FC = () => {
                           </strong>{' '}
                           · Recogida:{' '}
                           <strong className="text-[#1E293B]">
-                            {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                            {getPickupConditionLabel(lot.pickupCondition)}
                           </strong>
                         </p>
 

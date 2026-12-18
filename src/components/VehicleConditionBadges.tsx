@@ -16,14 +16,12 @@ import {
   ITV_STATUS_LABELS,
   MECHANICAL_STATUS_LABELS,
   MECHANICAL_STATUS_SHORT_LABELS,
-  PICKUP_CONDITION_LABELS,
   formatDateTimeEs,
   getVehicleTransportSummary,
   resolveDrivableStatus,
   resolveEngineStartStatus,
   resolveItvStatus,
   resolveMechanicalStatus,
-  resolvePickupCondition,
 } from '../lib/format';
 import {
   SELLER_DECLARATION_TEXT,
@@ -169,8 +167,18 @@ export const VehicleConditionCompactLabels: React.FC<{
       )}
 
       {showTransport && (
-        <span className="inline-flex items-center gap-1 rounded-md border border-[#DCE3EC] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-semibold leading-tight text-[#1E293B]">
-          <Truck className="h-3.5 w-3.5 shrink-0 text-[#475569]" aria-hidden="true" />
+        <span
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold leading-tight ${
+            transport.pickupSpecified
+              ? 'border-[#DCE3EC] bg-[#F8FAFC] text-[#1E293B]'
+              : 'border-[#DCE3EC] bg-[#F4F6F9] text-[#475569]'
+          }`}
+        >
+          {transport.pickupSpecified ? (
+            <Truck className="h-3.5 w-3.5 shrink-0 text-[#475569]" aria-hidden="true" />
+          ) : (
+            <HelpCircle className="h-3.5 w-3.5 shrink-0 text-[#64748B]" aria-hidden="true" />
+          )}
           <span>{compact ? transport.pickupCompactLabel : transport.pickupFullLabel}</span>
         </span>
       )}
@@ -188,13 +196,12 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
   const mech = resolveMechanicalStatus(auction.mechanicalStatus);
   const engine = resolveEngineStartStatus(auction.engineStartStatus);
   const drivable = resolveDrivableStatus(auction.drivableStatus);
-  const pickup = resolvePickupCondition(auction.pickupCondition);
 
   const itvTone = getItvTone(itv);
   const mechTone = getMechanicalTone(mech);
   const transport = getVehicleTransportSummary({
     drivableStatus: drivable,
-    pickupCondition: pickup,
+    pickupCondition: auction.pickupCondition,
   });
 
   return (
@@ -212,7 +219,7 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
           itvStatus={itv}
           mechanicalStatus={mech}
           drivableStatus={drivable}
-          pickupCondition={pickup}
+          pickupCondition={auction.pickupCondition}
           compact
         />
       </div>
@@ -273,7 +280,13 @@ export const VehicleConditionPanel: React.FC<{ auction: Auction }> = ({ auction 
             <Truck className="h-3.5 w-3.5 text-[#0F1E36]" aria-hidden="true" />
             <span>5. Recogida y transporte</span>
           </dt>
-          <dd className="mt-1 font-semibold text-[#1E293B]">{PICKUP_CONDITION_LABELS[pickup]}</dd>
+          <dd
+            className={`mt-1 font-semibold ${
+              transport.pickupSpecified ? 'text-[#1E293B]' : 'text-[#475569]'
+            }`}
+          >
+            {transport.pickupFullLabel}
+          </dd>
         </div>
       </dl>
 

@@ -18,15 +18,14 @@ import {
   ENGINE_START_LABELS,
   ITV_STATUS_LABELS,
   MECHANICAL_STATUS_LABELS,
-  PICKUP_CONDITION_LABELS,
   formatCurrencyEur,
   formatDateTimeEs,
   getEffectiveStatusLabel,
+  getPickupConditionLabel,
   resolveDrivableStatus,
   resolveEngineStartStatus,
   resolveItvStatus,
   resolveMechanicalStatus,
-  resolvePickupCondition,
   toDate,
 } from '../lib/format';
 import {
@@ -525,7 +524,7 @@ export const AdminPage: React.FC = () => {
                             </strong>{' '}
                             · Recogida:{' '}
                             <strong>
-                              {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                              {getPickupConditionLabel(lot.pickupCondition)}
                             </strong>
                           </p>
 
@@ -655,7 +654,7 @@ export const AdminPage: React.FC = () => {
                             </strong>{' '}
                             · Recogida:{' '}
                             <strong className="text-[#1E293B]">
-                              {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                              {getPickupConditionLabel(lot.pickupCondition)}
                             </strong>
                           </p>
                         </div>
@@ -787,7 +786,7 @@ export const AdminPage: React.FC = () => {
                           </strong>{' '}
                           · Recogida:{' '}
                           <strong className="text-[#1E293B]">
-                            {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                            {getPickupConditionLabel(lot.pickupCondition)}
                           </strong>
                         </p>
                         {lot.cancelReason && (

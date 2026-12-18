@@ -27,6 +27,8 @@ import {
   formatCurrencyEur,
   formatKilometers,
   generateSafeId,
+  getPickupConditionLabel,
+  isValidPickupCondition,
 } from '../lib/format';
 import { parseYouTubeUrl } from '../lib/youtube';
 import {
@@ -105,7 +107,7 @@ export const PublishPage: React.FC = () => {
   );
   const [engineStartStatus, setEngineStartStatus] = useState<EngineStartStatus>('arranca');
   const [drivableStatus, setDrivableStatus] = useState<DrivableStatus>('se_desplaza');
-  const [pickupCondition, setPickupCondition] = useState<PickupCondition>('comprador');
+  const [pickupCondition, setPickupCondition] = useState<PickupCondition | ''>('comprador');
   const [conditionNotes, setConditionNotes] = useState('');
 
   // Paso 3: Fotografías
@@ -245,7 +247,7 @@ export const PublishPage: React.FC = () => {
         setMechanicalStatus(src.mechanicalStatus || 'desconocido');
         setEngineStartStatus(src.engineStartStatus || 'no_comprobado');
         setDrivableStatus(src.drivableStatus || 'no_comprobado');
-        setPickupCondition(src.pickupCondition || 'comprador');
+        setPickupCondition(isValidPickupCondition(src.pickupCondition) ? src.pickupCondition : '');
         setConditionNotes(src.conditionNotes || '');
         setYoutubeUrlInput(
           src.youtubeVideoId ? `https://www.youtube.com/watch?v=${src.youtubeVideoId}` : ''
@@ -352,7 +354,7 @@ export const PublishPage: React.FC = () => {
       mechanicalStatus,
       engineStartStatus,
       drivableStatus,
-      pickupCondition,
+      pickupCondition: pickupCondition as PickupCondition,
       conditionNotes: conditionNotes.trim(),
       sellerDeclarationAccepted: declarationAccepted,
       version,
@@ -1409,7 +1411,7 @@ export const PublishPage: React.FC = () => {
                   itvStatus={itvStatus}
                   mechanicalStatus={mechanicalStatus}
                   drivableStatus={drivableStatus}
-                  pickupCondition={pickupCondition}
+                  pickupCondition={pickupCondition || undefined}
                   compact
                 />
               </div>
@@ -1445,7 +1447,7 @@ export const PublishPage: React.FC = () => {
                 <div>
                   <dt className="text-[#64748B]">Recogida y transporte</dt>
                   <dd className="mt-0.5 font-medium text-[#1E293B]">
-                    {PICKUP_CONDITION_LABELS[pickupCondition]}
+                    {getPickupConditionLabel(pickupCondition || undefined)}
                   </dd>
                 </div>
                 <div>
