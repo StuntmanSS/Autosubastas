@@ -337,6 +337,92 @@ describe('previewMode — aislamiento total sin credenciales Firebase, sin SDK y
     expect(firebaseSpies.getAuth).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('diferencia errores reales de programación frente a operaciones bloqueadas en previsualización', async () => {
+    const { LocalPreviewWriteBlockedError, isLocalPreviewWriteBlockedError } = await import(
+      './previewMode'
+    );
+
+    const blockedErr = new LocalPreviewWriteBlockedError('pujar');
+    const genuineTypeError = new TypeError('Cannot read properties of undefined');
+    const genuineRuntimeError = new Error('Fallo inesperado de aplicación');
+
+    expect(isLocalPreviewWriteBlockedError(blockedErr)).toBe(true);
+    expect(isLocalPreviewWriteBlockedError(genuineTypeError)).toBe(false);
+    expect(isLocalPreviewWriteBlockedError(genuineRuntimeError)).toBe(false);
+    expect(isLocalPreviewWriteBlockedError(null)).toBe(false);
+    expect(isLocalPreviewWriteBlockedError('texto')).toBe(false);
+  });
+
+  it('proporciona los tres perfiles demostrativos coherentes (visitante, usuario y administrador) y fotos locales para publicar', async () => {
+    const previewAdapter = await import('../services/localPreviewAdapter');
+    const { PREVIEW_PUBLISH_DEMO_PHOTOS } = await import('../data/localPreviewData');
+
+    const visitor = previewAdapter.previewGetSessionForPersona('visitor');
+    expect(visitor.firebaseUser).toBeNull();
+    expect(visitor.userAccount).toBeNull();
+    expect(visitor.isAdmin).toBe(false);
+    expect(visitor.isOwnerAdmin).toBe(false);
+
+    const user = previewAdapter.previewGetSessionForPersona('user');
+    expect(user.firebaseUser).not.toBeNull();
+    expect(user.userAccount).not.toBeNull();
+    expect(user.isAdmin).toBe(false);
+    expect(user.isOwnerAdmin).toBe(false);
+
+    const admin = previewAdapter.previewGetSessionForPersona('admin');
+    expect(admin.firebaseUser).not.toBeNull();
+    expect(admin.userAccount).not.toBeNull();
+    expect(admin.isAdmin).toBe(true);
+    expect(admin.isOwnerAdmin).toBe(true);
+
+    expect(PREVIEW_PUBLISH_DEMO_PHOTOS.length).toBeGreaterThanOrEqual(2);
+    for (const photoUrl of PREVIEW_PUBLISH_DEMO_PHOTOS) {
+      expect(photoUrl).toBeTruthy();
+      expect(photoUrl.startsWith('media://')).toBe(false);
+      expect(photoUrl.startsWith('https://firebasestorage')).toBe(false);
+    }
+
+    expect(firebaseSpies.initializeApp).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('renderiza PublishPage y AdminPage en previsualización sin errores rojos ni mensajes de almacenamiento en Firestore/Cloudinary', async () => {
+    const { AuthProvider } = await import('../context/AuthContext');
+    const { PublishPage } = await import('../pages/PublishPage');
+    const { AdminPage } = await import('../pages/AdminPage');
+
+    const publishHtml = renderToStaticMarkup(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/publicar'] },
+        React.createElement(AuthProvider, null, React.createElement(PublishPage))
+      )
+    );
+
+    expect(publishHtml).toContain('Asistente en modo previsualización');
+    expect(publishHtml).not.toContain('bg-[#FEF2F2]');
+    expect(publishHtml).not.toContain('Almacenamiento activo: Cloudinary');
+    expect(publishHtml).not.toContain('compresión automática en Firestore');
+
+    const adminHtml = renderToStaticMarkup(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/admin'] },
+        React.createElement(AuthProvider, null, React.createElement(AdminPage))
+      )
+    );
+
+    expect(adminHtml).toContain('Panel administrativo en modo previsualización');
+    expect(adminHtml).toContain('datos ficticios locales');
+    expect(adminHtml).toContain('sin conexión a Firebase');
+    expect(adminHtml).not.toContain('bg-[#FEF2F2]');
+    expect(adminHtml).not.toContain('Cloudinary Free');
+    expect(adminHtml).not.toContain('Firestore gratuito (/auctionMedia)');
+    expect(firebaseSpies.initializeApp).not.toHaveBeenCalled();
+    expect(firebaseSpies.getFirestore).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('auditoría estática de importaciones Firebase en rutas de previsualización', () => {

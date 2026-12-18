@@ -12,6 +12,9 @@
 export const LOCAL_PREVIEW_BANNER_TEXT =
   'MODO PREVISUALIZACIÓN — DATOS FICTICIOS — SIN CONEXIÓN A FIREBASE';
 
+export const LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE =
+  'Esta función no está disponible en el modo de previsualización. Estás explorando una demostración con datos ficticios.';
+
 export const LOCAL_PREVIEW_SESSION_KEY = 'turbo_local_preview_session';
 export const LOCAL_PREVIEW_PERSONA_KEY = 'turbo_local_preview_persona';
 
@@ -40,6 +43,13 @@ export class LocalPreviewWriteBlockedError extends Error {
     this.name = 'LocalPreviewWriteBlockedError';
     this.action = action;
   }
+}
+
+export function isLocalPreviewWriteBlockedError(err: unknown): err is LocalPreviewWriteBlockedError {
+  return (
+    err instanceof LocalPreviewWriteBlockedError ||
+    (err instanceof Error && err.name === 'LocalPreviewWriteBlockedError')
+  );
 }
 
 function getDefaultEnv(): PreviewEnvSource {

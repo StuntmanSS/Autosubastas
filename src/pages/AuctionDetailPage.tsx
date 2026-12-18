@@ -31,6 +31,10 @@ import {
   toDate,
 } from '../lib/format';
 import {
+  LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE,
+  isLocalPreviewWriteBlockedError,
+} from '../lib/previewMode';
+import {
   finalizeExpiredAuction,
   findAuctionBySlugOrId,
   getAuctionApprovedSnapshot,
@@ -220,9 +224,6 @@ export const AuctionDetailPage: React.FC = () => {
     setBidSuccess(null);
 
     if (isLocalPreview) {
-      setBidError(
-        'Modo previsualización local: las pujas reales están deshabilitadas (solo lectura sin conexión a Firebase).'
-      );
       return;
     }
 
@@ -249,6 +250,7 @@ export const AuctionDetailPage: React.FC = () => {
 
   const handleConfirmBid = async () => {
     if (!auction || !firebaseUser || !userAccount || confirmingBidAmount === null) return;
+    if (isLocalPreview) return;
     setBidError(null);
     setBidSuccess(null);
     setSubmittingBid(true);
@@ -275,6 +277,10 @@ export const AuctionDetailPage: React.FC = () => {
       setBidSuccess(messages.join(' '));
       setConfirmingBidAmount(null);
     } catch (err) {
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al registrar puja:', err);
       setBidError(
         err instanceof Error ? err.message : 'No se pudo procesar tu puja. Inténtalo de nuevo.'
       );
@@ -284,13 +290,7 @@ export const AuctionDetailPage: React.FC = () => {
   };
 
   const handleToggleFollow = async () => {
-    if (!auction) return;
-    if (isLocalPreview) {
-      setBidError(
-        'Modo previsualización local (solo lectura): el seguimiento de subastas está deshabilitado sin conexión a Firebase.'
-      );
-      return;
-    }
+    if (!auction || isLocalPreview) return;
     if (!firebaseUser) {
       openAuthModal('Accede a tu cuenta para seguir esta subasta.');
       return;
@@ -301,6 +301,10 @@ export const AuctionDetailPage: React.FC = () => {
       const next = await toggleWatchlist(firebaseUser.uid, auction, following);
       setFollowing(next);
     } catch (err) {
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al actualizar seguimiento:', err);
       setBidError(err instanceof Error ? err.message : 'No se pudo actualizar el seguimiento.');
     } finally {
       setFollowBusy(false);
@@ -387,19 +391,20 @@ export const AuctionDetailPage: React.FC = () => {
           {!isDemoAuction(auction) && auction.status !== 'draft' && (
             <button
               type="button"
-              disabled={followBusy}
+              disabled={followBusy || isLocalPreview}
+              title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
               onClick={() => void handleToggleFollow()}
-              className="inline-flex items-center gap-2 rounded-lg border border-[#DCE3EC] bg-white px-3.5 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] transition-colors min-h-[40px]"
+              className="inline-flex items-center gap-2 rounded-lg border border-[#DCE3EC] bg-white px-3.5 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] disabled:opacity-55 disabled:cursor-not-allowed disabled:hover:bg-white transition-colors min-h-[40px]"
             >
               {following ? (
                 <>
                   <BookmarkCheck className="h-4 w-4 text-[#C2410C]" aria-hidden="true" />
-                  <span>Siguiendo lote</span>
+                  <span>{isLocalPreview ? 'Siguiendo lote (solo vista)' : 'Siguiendo lote'}</span>
                 </>
               ) : (
                 <>
                   <Bookmark className="h-4 w-4 text-[#64748B]" aria-hidden="true" />
-                  <span>Seguir subasta</span>
+                  <span>{isLocalPreview ? 'Seguir subasta (deshabilitado)' : 'Seguir subasta'}</span>
                 </>
               )}
             </button>
@@ -713,13 +718,13 @@ export const AuctionDetailPage: React.FC = () => {
               {/* Formulario de puja con confirmación explícita anti-pulsaciones accidentales */}
               {isLocalPreview && isLive ? (
                 <div className="space-y-4">
-                  <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 space-y-2 text-xs text-[#92400E]">
-                    <p className="font-semibold">
-                      Modo previsualización local — Pujas deshabilitadas (solo lectura)
+                  <div className="rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] p-4 space-y-1.5 text-xs text-[#334155]">
+                    <p className="font-semibold text-[#0F1E36]">
+                      Pujas deshabilitadas en modo previsualización
                     </p>
                     <p className="leading-relaxed">
-                      Están visibles los importes, el estado de reserva, la cuenta atrás y el
-                      historial ficticio. Ninguna puja ni acción se envía a Firebase.
+                      {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE} Puedes consultar los importes, la
+                      reserva, la cuenta atrás y el historial ficticio.
                     </p>
                   </div>
 
@@ -743,9 +748,10 @@ export const AuctionDetailPage: React.FC = () => {
                   <button
                     type="button"
                     disabled
+                    title={LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE}
                     className="w-full rounded-lg bg-[#94A3B8] px-6 py-3.5 text-sm font-semibold text-white cursor-not-allowed min-h-[48px]"
                   >
-                    Pujas deshabilitadas en modo previsualización
+                    Pujar ahora (deshabilitado en previsualización)
                   </button>
 
                   {bidError && (

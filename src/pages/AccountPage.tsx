@@ -22,6 +22,10 @@ import {
   resolveDrivableStatus,
 } from '../lib/format';
 import {
+  LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE,
+  isLocalPreviewWriteBlockedError,
+} from '../lib/previewMode';
+import {
   loadUserDashboardData,
   markNotificationAsRead,
   toggleWatchlist,
@@ -50,8 +54,9 @@ export const AccountPage: React.FC = () => {
   const [city, setCity] = useState('');
   const [province, setProvince] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
-  const [profileMsg, setProfileMsg] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [profileSuccess, setProfileSuccess] = useState<string | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const fetchDashboard = useCallback(async () => {
     if (!firebaseUser) return;
@@ -114,19 +119,21 @@ export const AccountPage: React.FC = () => {
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isLocalPreview) {
-      setProfileMsg(
-        'Modo previsualización local (solo lectura): los cambios de perfil están deshabilitados y no se envían a Firebase.'
-      );
       return;
     }
     setSavingProfile(true);
-    setProfileMsg(null);
+    setProfileSuccess(null);
+    setProfileError(null);
     try {
       await updateUserProfile(firebaseUser.uid, { displayName, phone, city, province });
       await refreshAccount();
-      setProfileMsg('Perfil actualizado correctamente.');
+      setProfileSuccess('Perfil actualizado correctamente.');
     } catch (err) {
-      setProfileMsg(err instanceof Error ? err.message : 'No se pudo guardar el perfil.');
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al actualizar el perfil:', err);
+      setProfileError(err instanceof Error ? err.message : 'No se pudo guardar el perfil.');
     } finally {
       setSavingProfile(false);
     }
@@ -159,16 +166,16 @@ export const AccountPage: React.FC = () => {
       </div>
 
       {isLocalPreview && (
-        <div className="mt-4 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 text-xs text-[#92400E]">
-          <strong>Vista ficticia de solo lectura:</strong> estás explorando una cuenta local de
-          demostración. Puedes recorrer pujas, seguimiento, borradores, notificaciones, historial y
-          perfil sin conexión a Firebase.
+        <div className="mt-4 rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] px-4 py-3 text-xs text-[#334155]">
+          <strong className="text-[#0F1E36]">Cuenta demostrativa en solo lectura:</strong>{' '}
+          {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE} Puedes explorar pujas, seguimiento, anuncios,
+          notificaciones, historial y perfil.
         </div>
       )}
 
-      {actionNotice && (
-        <div className="mt-4 rounded-lg bg-[#0F1E36] text-white px-4 py-3 text-xs font-medium">
-          {actionNotice}
+      {actionError && (
+        <div className="mt-4 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] px-4 py-3 text-xs font-medium">
+          {actionError}
         </div>
       )}
 
@@ -293,13 +300,11 @@ export const AccountPage: React.FC = () => {
                   </div>
                   <button
                     type="button"
+                    disabled={isLocalPreview}
+                    title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                     onClick={async () => {
-                      if (isLocalPreview) {
-                        setActionNotice(
-                          'Modo previsualización local (solo lectura): no se puede modificar la lista de seguimiento.'
-                        );
-                        return;
-                      }
+                      if (isLocalPreview) return;
+                      setActionError(null);
                       try {
                         await toggleWatchlist(
                           firebaseUser.uid,
@@ -313,14 +318,16 @@ export const AccountPage: React.FC = () => {
                         );
                         await fetchDashboard();
                       } catch (err) {
-                        setActionNotice(
+                        if (isLocalPreviewWriteBlockedError(err)) return;
+                        console.error('Error al actualizar seguimiento:', err);
+                        setActionError(
                           err instanceof Error
                             ? err.message
                             : 'No se pudo actualizar la lista de seguimiento.'
                         );
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE3EC] px-3 py-1.5 text-xs font-medium text-[#475569] hover:border-[#FECACA] hover:text-[#991B1B] transition-colors shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE3EC] px-3 py-1.5 text-xs font-medium text-[#475569] hover:border-[#FECACA] hover:text-[#991B1B] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-[#DCE3EC] disabled:hover:text-[#475569] transition-colors shrink-0"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Dejar de seguir</span>
@@ -500,25 +507,25 @@ export const AccountPage: React.FC = () => {
                   {!ntf.read && (
                     <button
                       type="button"
+                      disabled={isLocalPreview}
+                      title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                       onClick={async () => {
-                        if (isLocalPreview) {
-                          setActionNotice(
-                            'Modo previsualización local (solo lectura): las notificaciones ficticias no modifican datos.'
-                          );
-                          return;
-                        }
+                        if (isLocalPreview) return;
+                        setActionError(null);
                         try {
                           await markNotificationAsRead(firebaseUser.uid, ntf.id);
                           await fetchDashboard();
                         } catch (err) {
-                          setActionNotice(
+                          if (isLocalPreviewWriteBlockedError(err)) return;
+                          console.error('Error al marcar notificación:', err);
+                          setActionError(
                             err instanceof Error
                               ? err.message
                               : 'No se pudo marcar la notificación.'
                           );
                         }
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#DCE3EC] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] shrink-0"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#DCE3EC] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white shrink-0"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Leída</span>
@@ -620,18 +627,35 @@ export const AccountPage: React.FC = () => {
               </div>
             </div>
 
-            {profileMsg && (
+            {profileSuccess && (
               <p className="text-xs font-medium text-[#166534] bg-[#F0FDF4] border border-[#BBF7D0] rounded-lg px-3.5 py-2">
-                {profileMsg}
+                {profileSuccess}
+              </p>
+            )}
+
+            {profileError && (
+              <p className="text-xs font-medium text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3.5 py-2">
+                {profileError}
+              </p>
+            )}
+
+            {isLocalPreview && (
+              <p className="text-xs text-[#475569] bg-[#F8FAFC] border border-[#DCE3EC] rounded-lg px-3.5 py-2.5">
+                {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE}
               </p>
             )}
 
             <button
               type="submit"
-              disabled={savingProfile}
-              className="rounded-lg bg-[#0F1E36] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1E293B] disabled:opacity-60 transition-colors"
+              disabled={savingProfile || isLocalPreview}
+              title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
+              className="rounded-lg bg-[#0F1E36] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1E293B] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
-              {savingProfile ? 'Guardando...' : 'Guardar cambios'}
+              {savingProfile
+                ? 'Guardando...'
+                : isLocalPreview
+                  ? 'Guardar cambios (deshabilitado en previsualización)'
+                  : 'Guardar cambios'}
             </button>
           </form>
         )}

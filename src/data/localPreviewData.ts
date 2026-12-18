@@ -43,6 +43,8 @@ export const PREVIEW_ADMIN_UID = 'preview_uid_admin_owner';
 export const PREVIEW_DELEGATED_ADMIN_UID = 'preview_uid_admin_elena';
 export const PREVIEW_SUSPENDED_ADMIN_UID = 'preview_uid_admin_suspended';
 
+export const PREVIEW_PUBLISH_DEMO_PHOTOS: readonly string[] = [bmwM3Img, porsche911Img];
+
 export interface PreviewDataset {
   auctions: Auction[];
   bidsByAuction: Record<string, Bid[]>;

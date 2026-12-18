@@ -28,6 +28,10 @@ import {
   toDate,
 } from '../lib/format';
 import {
+  LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE,
+  isLocalPreviewWriteBlockedError,
+} from '../lib/previewMode';
+import {
   finalizeExpiredAuction,
   getAuctionApprovedSnapshot,
   getAuctionPrivateDetails,
@@ -77,6 +81,7 @@ export const AdminPage: React.FC = () => {
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [errorFeedback, setErrorFeedback] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [runtimeSummary, setRuntimeSummary] = useState<RuntimeEnvironmentSummary>({
     environment: isLocalPreview ? 'local_preview' : 'development',
@@ -183,10 +188,8 @@ export const AdminPage: React.FC = () => {
 
   const handleModerate = async (auction: Auction, action: 'approve' | 'reject' | 'cancel') => {
     setFeedback(null);
+    setErrorFeedback(null);
     if (isLocalPreview) {
-      setFeedback(
-        'Modo previsualización local (solo lectura): las acciones de moderación están bloqueadas y no se conectan a Firebase.'
-      );
       return;
     }
     setBusyId(auction.id);
@@ -208,7 +211,11 @@ export const AdminPage: React.FC = () => {
       );
       await loadAll();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'No se pudo completar la moderación.');
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error en moderación de subasta:', err);
+      setErrorFeedback(err instanceof Error ? err.message : 'No se pudo completar la moderación.');
     } finally {
       setBusyId(null);
     }
@@ -216,10 +223,8 @@ export const AdminPage: React.FC = () => {
 
   const handleFinalizeExpired = async (auction: Auction) => {
     setFeedback(null);
+    setErrorFeedback(null);
     if (isLocalPreview) {
-      setFeedback(
-        'Modo previsualización local (solo lectura): el cierre y adjudicación de subastas está bloqueado sin conexión a Firebase.'
-      );
       return;
     }
     setBusyId(auction.id);
@@ -234,7 +239,11 @@ export const AdminPage: React.FC = () => {
       );
       await loadAll();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'No se pudo cerrar la subasta vencida.');
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al cerrar subasta vencida:', err);
+      setErrorFeedback(err instanceof Error ? err.message : 'No se pudo cerrar la subasta vencida.');
     } finally {
       setBusyId(null);
     }
@@ -242,22 +251,21 @@ export const AdminPage: React.FC = () => {
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!settingsDraft) return;
-    if (isLocalPreview) {
-      setFeedback(
-        'Modo previsualización local (solo lectura): la configuración global ficticia no puede guardarse en Firebase.'
-      );
-      return;
-    }
+    if (!settingsDraft || isLocalPreview) return;
     setBusyId('settings');
     setFeedback(null);
+    setErrorFeedback(null);
     try {
       await savePlatformSettings(settingsDraft, firebaseUser, adminName);
       await refreshSettings();
       await loadAll();
       setFeedback('Configuración global guardada en Firestore con auditoría obligatoria.');
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'No se pudo guardar la configuración.');
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al guardar configuración global:', err);
+      setErrorFeedback(err instanceof Error ? err.message : 'No se pudo guardar la configuración.');
     } finally {
       setBusyId(null);
     }
@@ -265,13 +273,11 @@ export const AdminPage: React.FC = () => {
 
   const handleSeedInitial = async () => {
     if (isLocalPreview) {
-      setFeedback(
-        'Modo previsualización local (solo lectura): no se realizan escrituras en /demoAuctions.'
-      );
       return;
     }
     setBusyId('seed');
     setFeedback(null);
+    setErrorFeedback(null);
     try {
       const count = await seedInitialShowcaseCatalog(firebaseUser, adminName);
       setFeedback(
@@ -281,7 +287,11 @@ export const AdminPage: React.FC = () => {
       );
       await loadAll();
     } catch (err) {
-      setFeedback(
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al sembrar catálogo demo:', err);
+      setErrorFeedback(
         err instanceof Error ? err.message : 'No se pudo cargar el catálogo de demostración.'
       );
     } finally {
@@ -383,12 +393,11 @@ export const AdminPage: React.FC = () => {
       </div>
 
       {isLocalPreview && (
-        <div className="mt-4 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
-          <strong>Panel administrativo en modo previsualización (estrictamente solo lectura):</strong>{' '}
-          puedes explorar todas las pestañas (pendientes, activas, finalizadas, usuarios,
-          instantáneas inmutables, configuración y auditoría) e inspeccionar datos privados
-          ficticios. Ninguna operación de aprobación, rechazo, cancelación, gestión de usuarios o
-          configuración puede alcanzar Firebase.
+        <div className="mt-4 rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] p-4 text-xs text-[#334155]">
+          <strong className="text-[#0F1E36]">Panel administrativo en modo previsualización:</strong>{' '}
+          {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE} Puedes explorar las 7 secciones, revisar
+          instantáneas y consultar datos privados ficticios; los controles de escritura permanecen
+          deshabilitados.
         </div>
       )}
 
@@ -396,13 +405,15 @@ export const AdminPage: React.FC = () => {
       <div className="mt-5 rounded-xl bg-white border border-[#DCE3EC] p-4 text-xs text-[#475569] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>
-            Proyecto:{' '}
-            <strong className="font-mono text-[#0F1E36]">{runtimeSummary.projectId}</strong>
+            {isLocalPreview ? 'Origen de datos:' : 'Proyecto:'}{' '}
+            <strong className="font-mono text-[#0F1E36]">
+              {isLocalPreview ? 'datos ficticios locales' : runtimeSummary.projectId}
+            </strong>
           </span>
           <span>
-            Firestore:{' '}
+            {isLocalPreview ? 'Conexión:' : 'Firestore:'}{' '}
             <strong className="font-mono text-[#0F1E36]">
-              {runtimeSummary.firestoreDatabaseId}
+              {isLocalPreview ? 'sin conexión a Firebase' : runtimeSummary.firestoreDatabaseId}
             </strong>
           </span>
           <span>
@@ -473,6 +484,12 @@ export const AdminPage: React.FC = () => {
         </div>
       )}
 
+      {errorFeedback && (
+        <div className="mt-5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] px-4 py-3 text-xs font-medium">
+          {errorFeedback}
+        </div>
+      )}
+
       {/* Pestañas claramente separadas */}
       <div className="mt-7 flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#DCE3EC]">
         {(
@@ -509,10 +526,20 @@ export const AdminPage: React.FC = () => {
           {tab === 'pending' && (
             <section className="space-y-4">
               <div className="rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] p-4 text-xs text-[#334155]">
-                Los anuncios pendientes están <strong>congelados en Firestore</strong>: ni el
-                vendedor ni administración pueden modificar los datos del vehículo, estado mecánico,
-                ITV, reserva, vídeo ni fotografías. Al aprobar, se crea atómicamente la instantánea
-                inmutable de aprobación.
+                {isLocalPreview ? (
+                  <>
+                    Los anuncios pendientes se muestran en <strong>modo de solo lectura</strong>{' '}
+                    con datos ficticios locales. Puedes inspeccionar los datos privados y la ficha;
+                    las acciones de aprobación y rechazo permanecen deshabilitadas.
+                  </>
+                ) : (
+                  <>
+                    Los anuncios pendientes están <strong>congelados en Firestore</strong>: ni el
+                    vendedor ni administración pueden modificar los datos del vehículo, estado
+                    mecánico, ITV, reserva, vídeo ni fotografías. Al aprobar, se crea atómicamente
+                    la instantánea inmutable de aprobación.
+                  </>
+                )}
               </div>
 
               <div className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
@@ -607,18 +634,20 @@ export const AdminPage: React.FC = () => {
 
                           <button
                             type="button"
-                            disabled={busyId === lot.id}
+                            disabled={busyId === lot.id || isLocalPreview}
+                            title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                             onClick={() => void handleModerate(lot, 'approve')}
-                            className="rounded-lg bg-[#166534] px-4 py-2 text-xs font-semibold text-white hover:bg-[#14532D] disabled:opacity-60"
+                            className="rounded-lg bg-[#166534] px-4 py-2 text-xs font-semibold text-white hover:bg-[#14532D] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#166534]"
                           >
                             Aprobar y publicar
                           </button>
 
                           <button
                             type="button"
-                            disabled={busyId === lot.id}
+                            disabled={busyId === lot.id || isLocalPreview}
+                            title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                             onClick={() => void handleModerate(lot, 'reject')}
-                            className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs font-semibold text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-60"
+                            className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs font-semibold text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#FEF2F2]"
                           >
                             Rechazar
                           </button>
@@ -628,12 +657,18 @@ export const AdminPage: React.FC = () => {
                       <div className="max-w-xl">
                         <input
                           type="text"
+                          disabled={isLocalPreview}
+                          title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                           value={reasonInputs[lot.id] || ''}
                           onChange={(e) =>
                             setReasonInputs((prev) => ({ ...prev, [lot.id]: e.target.value }))
                           }
-                          placeholder="Motivo obligatorio si rechazas este anuncio (mínimo 5 caracteres)..."
-                          className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#1E293B]"
+                          placeholder={
+                            isLocalPreview
+                              ? 'Acciones de moderación deshabilitadas en modo previsualización'
+                              : 'Motivo obligatorio si rechazas este anuncio (mínimo 5 caracteres)...'
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#1E293B] disabled:bg-[#F4F6F9] disabled:text-[#64748B] disabled:cursor-not-allowed"
                         />
                       </div>
 
@@ -728,10 +763,13 @@ export const AdminPage: React.FC = () => {
                           {!isExpiredActive && (
                             <button
                               type="button"
-                              disabled={busyId === lot.id}
+                              disabled={busyId === lot.id || isLocalPreview}
+                              title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                               onClick={async () => {
+                                if (isLocalPreview) return;
                                 setBusyId(lot.id);
                                 setFeedback(null);
+                                setErrorFeedback(null);
                                 try {
                                   await updateAuctionAdminFlags({
                                     auctionId: lot.id,
@@ -739,7 +777,9 @@ export const AdminPage: React.FC = () => {
                                   });
                                   await loadAll();
                                 } catch (err) {
-                                  setFeedback(
+                                  if (isLocalPreviewWriteBlockedError(err)) return;
+                                  console.error('Error al actualizar destacado:', err);
+                                  setErrorFeedback(
                                     err instanceof Error
                                       ? err.message
                                       : 'No se pudo actualizar el estado destacado.'
@@ -748,7 +788,7 @@ export const AdminPage: React.FC = () => {
                                   setBusyId(null);
                                 }
                               }}
-                              className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
+                              className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
                             >
                               {lot.featured ? 'Quitar destacado' : 'Destacar'}
                             </button>
@@ -757,9 +797,10 @@ export const AdminPage: React.FC = () => {
                           {isExpiredActive && (
                             <button
                               type="button"
-                              disabled={busyId === lot.id}
+                              disabled={busyId === lot.id || isLocalPreview}
+                              title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                               onClick={() => void handleFinalizeExpired(lot)}
-                              className="rounded-lg bg-[#0F1E36] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E293B]"
+                              className="rounded-lg bg-[#0F1E36] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E293B] disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               Cerrar vencida
                             </button>
@@ -767,9 +808,10 @@ export const AdminPage: React.FC = () => {
 
                           <button
                             type="button"
-                            disabled={busyId === lot.id}
+                            disabled={busyId === lot.id || isLocalPreview}
+                            title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                             onClick={() => void handleModerate(lot, 'cancel')}
-                            className="rounded-lg bg-[#C2410C] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#9A3412]"
+                            className="rounded-lg bg-[#C2410C] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#9A3412] disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             Cancelar subasta
                           </button>
@@ -779,12 +821,18 @@ export const AdminPage: React.FC = () => {
                       <div className="max-w-xl">
                         <input
                           type="text"
+                          disabled={isLocalPreview}
+                          title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                           value={reasonInputs[lot.id] || ''}
                           onChange={(e) =>
                             setReasonInputs((prev) => ({ ...prev, [lot.id]: e.target.value }))
                           }
-                          placeholder="Motivo obligatorio para cancelar esta subasta..."
-                          className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#1E293B]"
+                          placeholder={
+                            isLocalPreview
+                              ? 'Acciones de cancelación deshabilitadas en modo previsualización'
+                              : 'Motivo obligatorio para cancelar esta subasta...'
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#1E293B] disabled:bg-[#F4F6F9] disabled:text-[#64748B] disabled:cursor-not-allowed"
                         />
                       </div>
 
@@ -879,12 +927,14 @@ export const AdminPage: React.FC = () => {
             <section className="space-y-5">
               <div className="rounded-xl bg-white border border-[#DCE3EC] p-5">
                 <h2 className="text-sm font-semibold text-[#0F1E36]">
-                  Jerarquía de administradores protegida en Firestore
+                  {isLocalPreview
+                    ? 'Jerarquía de administradores y usuarios (datos ficticios locales)'
+                    : 'Jerarquía de administradores protegida en Firestore'}
                 </h2>
                 <p className="mt-1 text-xs text-[#475569]">
-                  Únicamente el administrador propietario verificado ({BOOTSTRAPPED_ADMIN_EMAIL})
-                  puede conceder o revocar permisos de administrador. Si se suspende a un
-                  administrador delegado, pierde de inmediato todos sus privilegios en Firestore.
+                  {isLocalPreview
+                    ? `${LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE} Los botones de suspensión y delegación de permisos aparecen deshabilitados.`
+                    : `Únicamente el administrador propietario verificado (${BOOTSTRAPPED_ADMIN_EMAIL}) puede conceder o revocar permisos de administrador. Si se suspende a un administrador delegado, pierde de inmediato todos sus privilegios en Firestore.`}
                 </p>
                 {!isOwnerAdmin && (
                   <p className="mt-2 text-xs font-semibold text-[#92400E]">
@@ -933,10 +983,13 @@ export const AdminPage: React.FC = () => {
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            disabled={busyId === u.uid}
+                            disabled={busyId === u.uid || isLocalPreview}
+                            title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                             onClick={async () => {
+                              if (isLocalPreview) return;
                               setBusyId(u.uid);
                               setFeedback(null);
+                              setErrorFeedback(null);
                               try {
                                 await updateUserByAdmin({
                                   targetUser: u,
@@ -951,7 +1004,9 @@ export const AdminPage: React.FC = () => {
                                 });
                                 await loadAll();
                               } catch (err) {
-                                setFeedback(
+                                if (isLocalPreviewWriteBlockedError(err)) return;
+                                console.error('Error al actualizar usuario:', err);
+                                setErrorFeedback(
                                   err instanceof Error
                                     ? err.message
                                     : 'No se pudo actualizar el estado del usuario.'
@@ -960,7 +1015,7 @@ export const AdminPage: React.FC = () => {
                                 setBusyId(null);
                               }
                             }}
-                            className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                            className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed ${
                               u.status === 'active'
                                 ? 'border border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
                                 : 'bg-[#166534] text-white'
@@ -973,10 +1028,15 @@ export const AdminPage: React.FC = () => {
                             (!isOtherAdmin ? (
                               <button
                                 type="button"
-                                disabled={busyId === u.uid}
+                                disabled={busyId === u.uid || isLocalPreview}
+                                title={
+                                  isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined
+                                }
                                 onClick={async () => {
+                                  if (isLocalPreview) return;
                                   setBusyId(u.uid);
                                   setFeedback(null);
+                                  setErrorFeedback(null);
                                   try {
                                     await grantAdminRole({
                                       targetUid: u.uid,
@@ -987,7 +1047,9 @@ export const AdminPage: React.FC = () => {
                                     setFeedback(`Permisos de administrador delegados a ${u.email}.`);
                                     await loadAll();
                                   } catch (err) {
-                                    setFeedback(
+                                    if (isLocalPreviewWriteBlockedError(err)) return;
+                                    console.error('Error al conceder rol admin:', err);
+                                    setErrorFeedback(
                                       err instanceof Error
                                         ? err.message
                                         : 'No se pudo conceder el rol de administrador.'
@@ -996,17 +1058,22 @@ export const AdminPage: React.FC = () => {
                                     setBusyId(null);
                                   }
                                 }}
-                                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
+                                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
                               >
                                 Conceder admin
                               </button>
                             ) : (
                               <button
                                 type="button"
-                                disabled={busyId === u.uid}
+                                disabled={busyId === u.uid || isLocalPreview}
+                                title={
+                                  isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined
+                                }
                                 onClick={async () => {
+                                  if (isLocalPreview) return;
                                   setBusyId(u.uid);
                                   setFeedback(null);
+                                  setErrorFeedback(null);
                                   try {
                                     await revokeAdminRole({
                                       targetUid: u.uid,
@@ -1017,7 +1084,9 @@ export const AdminPage: React.FC = () => {
                                     setFeedback(`Permisos de administrador revocados a ${u.email}.`);
                                     await loadAll();
                                   } catch (err) {
-                                    setFeedback(
+                                    if (isLocalPreviewWriteBlockedError(err)) return;
+                                    console.error('Error al revocar rol admin:', err);
+                                    setErrorFeedback(
                                       err instanceof Error
                                         ? err.message
                                         : 'No se pudo revocar el rol de administrador.'
@@ -1026,7 +1095,7 @@ export const AdminPage: React.FC = () => {
                                     setBusyId(null);
                                   }
                                 }}
-                                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#475569] hover:bg-[#F4F6F9]"
+                                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#475569] hover:bg-[#F4F6F9] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
                               >
                                 Revocar admin
                               </button>
@@ -1048,12 +1117,23 @@ export const AdminPage: React.FC = () => {
                   Verificación de instantáneas de aprobación inmutables
                 </h2>
                 <p className="text-xs text-[#475569] leading-relaxed">
-                  Cada subasta aprobada conserva un documento inmutable en{' '}
-                  <code className="font-mono text-[#0F1E36]">
-                    /auctions/{'{auctionId}'}/snapshots/approved
-                  </code>{' '}
-                  creado atómicamente durante la aprobación. Las reglas de Firestore impiden editar
-                  o borrar esa instantánea y bloquean cualquier alteración silenciosa del anuncio.
+                  {isLocalPreview ? (
+                    <>
+                      Vista de demostración con instantáneas ficticias almacenadas localmente.
+                      Pulsa «Inspeccionar instantánea» para consultar el resumen inmutable de cada
+                      lote sin conexión a Firebase.
+                    </>
+                  ) : (
+                    <>
+                      Cada subasta aprobada conserva un documento inmutable en{' '}
+                      <code className="font-mono text-[#0F1E36]">
+                        /auctions/{'{auctionId}'}/snapshots/approved
+                      </code>{' '}
+                      creado atómicamente durante la aprobación. Las reglas de Firestore impiden
+                      editar o borrar esa instantánea y bloquean cualquier alteración silenciosa del
+                      anuncio.
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -1166,16 +1246,23 @@ export const AdminPage: React.FC = () => {
           {/* 6. CONFIGURACIÓN GLOBAL (SOLO PROPIETARIO) */}
           {tab === 'settings' && settingsDraft && (
             <div className="space-y-4">
-              {!isOwnerAdmin && (
-                <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
-                  Solo el administrador propietario verificado ({BOOTSTRAPPED_ADMIN_EMAIL}) puede
-                  modificar la configuración global de la plataforma. Los administradores delegados
-                  pueden consultarla en modo de solo lectura.
+              {isLocalPreview ? (
+                <div className="rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] p-4 text-xs text-[#334155]">
+                  <strong className="text-[#0F1E36]">Configuración ficticia en solo lectura:</strong>{' '}
+                  {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE}
                 </div>
+              ) : (
+                !isOwnerAdmin && (
+                  <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
+                    Solo el administrador propietario verificado ({BOOTSTRAPPED_ADMIN_EMAIL}) puede
+                    modificar la configuración global de la plataforma. Los administradores
+                    delegados pueden consultarla en modo de solo lectura.
+                  </div>
+                )
               )}
               <form onSubmit={(e) => void handleSaveSettings(e)}>
                 <fieldset
-                  disabled={!isOwnerAdmin}
+                  disabled={!isOwnerAdmin || isLocalPreview}
                   className="grid grid-cols-1 lg:grid-cols-2 gap-6 disabled:opacity-75"
                 >
                   <div className="rounded-xl bg-white border border-[#DCE3EC] p-6 space-y-4">
@@ -1409,10 +1496,15 @@ export const AdminPage: React.FC = () => {
                       <div className="pt-3">
                         <button
                           type="submit"
-                          disabled={busyId === 'settings'}
-                          className="rounded-lg bg-[#0F1E36] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#1E293B] disabled:opacity-60 transition-colors"
+                          disabled={busyId === 'settings' || isLocalPreview}
+                          title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
+                          className="rounded-lg bg-[#0F1E36] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#1E293B] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                         >
-                          {busyId === 'settings' ? 'Guardando...' : 'Guardar configuración'}
+                          {busyId === 'settings'
+                            ? 'Guardando...'
+                            : isLocalPreview
+                              ? 'Guardar configuración (deshabilitado)'
+                              : 'Guardar configuración'}
                         </button>
                       </div>
                     )}

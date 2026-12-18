@@ -30,6 +30,11 @@ import {
   getPickupConditionLabel,
   isValidPickupCondition,
 } from '../lib/format';
+import {
+  LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE,
+  isLocalPreviewWriteBlockedError,
+} from '../lib/previewMode';
+import { PREVIEW_PUBLISH_DEMO_PHOTOS } from '../data/localPreviewData';
 import { parseYouTubeUrl } from '../lib/youtube';
 import {
   getAuctionForEditing,
@@ -156,6 +161,60 @@ export const PublishPage: React.FC = () => {
     }
   }, [userAccount?.phone, sellerPhone]);
 
+  // En modo previsualización (sin borrador ni reenvío), pre-cargar un vehículo ficticio completo
+  // con fotografías locales para poder recorrer los 6 pasos sin errores ni escrituras reales.
+  useEffect(() => {
+    if (!isLocalPreview || draftParam || resubmitParam) return;
+    setTitle((prev) => prev || '1997 BMW M3 E36 3.2 Coupé 6 vel. (Demostración)');
+    setMake((prev) => prev || 'BMW');
+    setModel((prev) => prev || 'M3 E36 3.2 Coupé');
+    setYear('1997');
+    setMileageKm('118400');
+    setCategory('deportivo');
+    setFuel('Gasolina');
+    setTransmission('Manual 6 vel.');
+    setPowerHp('321');
+    setExteriorColor((prev) => prev || 'Azul Estoril metalizado');
+    setLocation((prev) => prev || 'Valencia');
+    setProvince((prev) => prev || 'Valencia');
+    setDescription(
+      (prev) =>
+        prev ||
+        'Unidad demostrativa ficticia para explorar el asistente de publicación de TURBO en modo previsualización local. Historial de mantenimiento sellado, interior en cuero gris, dos llaves originales y documentación al día.'
+    );
+    setHighlightsText(
+      (prev) =>
+        prev ||
+        'Unidad de demostración ficticia (solo previsualización)\nLibro de revisiones y facturas recientes\nPintura original en Azul Estoril'
+    );
+    setItvStatus('en_vigor');
+    setMechanicalStatus('funciona_correctamente');
+    setEngineStartStatus('arranca');
+    setDrivableStatus('se_desplaza');
+    setPickupCondition('comprador');
+    setConditionNotes(
+      (prev) =>
+        prev ||
+        'Pequeño roce estético en el paragolpes delantero propio del uso. Sin avisos en cuadro ni fugas apreciables.'
+    );
+    setStartingPrice('24000');
+    setMinIncrement('500');
+    setHasReserve(true);
+    setReservePrice('32000');
+    setRegistrationPlate((prev) => prev || 'V-1997-DM');
+    setSellerPhone((prev) => prev || '+34 600 123 456');
+    setUploadedPhotos((prev) =>
+      prev.length > 0
+        ? prev
+        : PREVIEW_PUBLISH_DEMO_PHOTOS.map((url, idx) => ({
+            url,
+            mediaId: `preview-demo-photo-${idx + 1}`,
+            auctionId,
+            provider: 'firestore_free',
+          }))
+    );
+  }, [isLocalPreview, draftParam, resubmitParam, auctionId]);
+
   // Cargar borrador existente (?draft=) o generar nueva versión desde anuncio rechazado (?resubmit=)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
@@ -178,7 +237,7 @@ export const PublishPage: React.FC = () => {
           return;
         }
         const { auction: src, privateDetails: priv } = loaded;
-        if (src.sellerId !== firebaseUser.uid) {
+        if (!isLocalPreview && src.sellerId !== firebaseUser.uid) {
           setError('Solo el vendedor propietario puede editar o reenviar este anuncio.');
           setLoadingInitial(false);
           return;
@@ -217,17 +276,30 @@ export const PublishPage: React.FC = () => {
           setPreviousVersionId(src.id);
           setPreviousRejectReason(src.cancelReason || '');
 
-          // Clonar fotos media:// al nuevo ID para mantener privacidad en la versión rechazada
-          const cloned: UploadedVehiclePhoto[] = [];
-          for (const url of src.galleryImages || []) {
-            try {
-              const photo = await cloneMediaPhotoForNewAuction(url, firebaseUser.uid, newId);
-              cloned.push(photo);
-            } catch {
-              // Si alguna imagen antigua no se pudo recuperar, permitir subir nuevas
+          if (isLocalPreview) {
+            if (!cancelled) {
+              setUploadedPhotos(
+                (src.galleryImages || []).map((url, idx) => ({
+                  url,
+                  mediaId: `preview-resubmit-photo-${idx + 1}`,
+                  auctionId: newId,
+                  provider: 'firestore_free',
+                }))
+              );
             }
+          } else {
+            // Clonar fotos media:// al nuevo ID para mantener privacidad en la versión rechazada
+            const cloned: UploadedVehiclePhoto[] = [];
+            for (const url of src.galleryImages || []) {
+              try {
+                const photo = await cloneMediaPhotoForNewAuction(url, firebaseUser.uid, newId);
+                cloned.push(photo);
+              } catch {
+                // Si alguna imagen antigua no se pudo recuperar, permitir subir nuevas
+              }
+            }
+            if (!cancelled) setUploadedPhotos(cloned);
           }
-          if (!cancelled) setUploadedPhotos(cloned);
         }
 
         setTitle(src.title || '');
@@ -438,10 +510,12 @@ export const PublishPage: React.FC = () => {
   const handleNextStep = () => {
     setError(null);
     setDraftSavedMsg(null);
-    const err = validateStep(step);
-    if (err) {
-      setError(err);
-      return;
+    if (!isLocalPreview) {
+      const err = validateStep(step);
+      if (err) {
+        setError(err);
+        return;
+      }
     }
     setStep((s) => Math.min(6, s + 1));
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -458,9 +532,6 @@ export const PublishPage: React.FC = () => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
     if (isLocalPreview) {
-      setError(
-        'Modo previsualización local (solo lectura): la subida de fotografías está deshabilitada sin conexión a Firebase. Puedes avanzar al paso siguiente para explorar el resto del formulario.'
-      );
       e.target.value = '';
       return;
     }
@@ -480,6 +551,10 @@ export const PublishPage: React.FC = () => {
         setUploadedPhotos((prev) => [...prev, uploaded]);
       }
     } catch (err) {
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al subir fotografías:', err);
       setError(
         err instanceof Error ? err.message : 'No se pudieron guardar las fotografías seleccionadas.'
       );
@@ -492,15 +567,18 @@ export const PublishPage: React.FC = () => {
 
   const handleRemovePhoto = async (index: number) => {
     if (isLocalPreview) {
-      setError(
-        'Modo previsualización local (solo lectura): no se pueden eliminar fotografías del catálogo ficticio.'
-      );
       return;
     }
     const target = uploadedPhotos[index];
     setUploadedPhotos((prev) => prev.filter((_, i) => i !== index));
     if (target) {
-      await deleteUploadedVehiclePhoto(target);
+      try {
+        await deleteUploadedVehiclePhoto(target);
+      } catch (err) {
+        if (!isLocalPreviewWriteBlockedError(err)) {
+          console.error('Error al eliminar fotografía:', err);
+        }
+      }
     }
   };
 
@@ -508,9 +586,6 @@ export const PublishPage: React.FC = () => {
     setError(null);
     setDraftSavedMsg(null);
     if (isLocalPreview) {
-      setError(
-        'Modo previsualización local (solo lectura): guardar borradores está deshabilitado y no escribe datos en Firebase.'
-      );
       return;
     }
     for (const s of [1, 2, 3, 4, 5]) {
@@ -530,6 +605,10 @@ export const PublishPage: React.FC = () => {
         'Borrador guardado correctamente en tu cuenta. Podrás seguir editándolo hasta que lo envíes a revisión.'
       );
     } catch (err) {
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al guardar borrador:', err);
       setError(err instanceof Error ? err.message : 'No se pudo guardar el borrador.');
     } finally {
       setSavingDraft(false);
@@ -542,9 +621,6 @@ export const PublishPage: React.FC = () => {
     setDraftSavedMsg(null);
 
     if (isLocalPreview) {
-      setError(
-        'Modo previsualización local (solo lectura): el envío y publicación de vehículos están bloqueados sin conexión a Firebase.'
-      );
       return;
     }
 
@@ -568,6 +644,10 @@ export const PublishPage: React.FC = () => {
       );
       setCreatedResult(res);
     } catch (err) {
+      if (isLocalPreviewWriteBlockedError(err)) {
+        return;
+      }
+      console.error('Error al enviar vehículo:', err);
       setError(err instanceof Error ? err.message : 'No se pudo enviar el vehículo.');
     } finally {
       setSubmitting(false);
@@ -645,10 +725,11 @@ export const PublishPage: React.FC = () => {
       </div>
 
       {isLocalPreview && (
-        <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
-          <strong>Formulario en modo previsualización (solo lectura):</strong> puedes recorrer los 6
-          pasos del asistente de publicación, pero la subida de fotografías, el guardado de
-          borradores y el envío a revisión están bloqueados sin conexión a Firebase.
+        <div className="rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] p-4 text-xs text-[#334155]">
+          <strong className="text-[#0F1E36]">Asistente en modo previsualización:</strong> puedes
+          recorrer libremente los 6 pasos y probar sus campos con un vehículo ficticio de
+          demostración. La subida de fotografías, el guardado de borradores y el envío a revisión
+          permanecen deshabilitados sin conexión a Firebase.
         </div>
       )}
 
@@ -673,21 +754,22 @@ export const PublishPage: React.FC = () => {
           {WIZARD_STEPS.map((s) => {
             const active = s.num === step;
             const completed = s.num < step;
+            const canJump = isLocalPreview || s.num <= step;
             return (
               <button
                 key={s.num}
                 type="button"
                 onClick={() => {
-                  if (s.num <= step) {
+                  if (canJump) {
                     setError(null);
                     setStep(s.num);
                   }
                 }}
-                disabled={s.num > step}
+                disabled={!canJump}
                 className={`rounded-lg px-2.5 py-2 text-left transition-colors min-h-[48px] ${
                   active
                     ? 'bg-[#0F1E36] text-white'
-                    : completed
+                    : completed || isLocalPreview
                       ? 'bg-[#EDF1F7] text-[#0F1E36] hover:bg-[#DCE3EC]'
                       : 'bg-[#F4F6F9] text-[#94A3B8] cursor-not-allowed'
                 }`}
@@ -1096,26 +1178,46 @@ export const PublishPage: React.FC = () => {
                   3. Fotografías del vehículo
                 </h2>
                 <p className="text-xs text-[#64748B] mt-1">
-                  {activeMediaProvider === 'cloudinary_free'
-                    ? `Almacenamiento activo: Cloudinary gratuito (hasta ${maxPhotos} fotos en alta definición).`
-                    : `Almacenamiento activo: compresión automática en Firestore gratuito (hasta ${maxPhotos} fotos por anuncio, 0 €).`}
+                  {isLocalPreview
+                    ? 'Modo previsualización local: se muestran fotografías ficticias locales de demostración. No se suben imágenes a Firebase ni a servicios externos.'
+                    : activeMediaProvider === 'cloudinary_free'
+                      ? `Almacenamiento activo: Cloudinary gratuito (hasta ${maxPhotos} fotos en alta definición).`
+                      : `Almacenamiento activo: compresión automática en Firestore gratuito (hasta ${maxPhotos} fotos por anuncio, 0 €).`}
                 </p>
               </div>
-              <label className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg bg-[#0F1E36] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1A2F50] transition-colors min-h-[44px] whitespace-nowrap">
-                <Upload className="h-4 w-4" aria-hidden="true" />
-                <span>
-                  {uploadingPhoto ? `Guardando (${uploadProgress}%)...` : 'Subir fotografías'}
-                </span>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  multiple
-                  disabled={uploadingPhoto || uploadedPhotos.length >= maxPhotos}
-                  onChange={(e) => void handlePhotoUpload(e)}
-                  className="sr-only"
-                />
-              </label>
+              {isLocalPreview ? (
+                <button
+                  type="button"
+                  disabled
+                  title={LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE}
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#94A3B8] px-4 py-2.5 text-xs font-semibold text-white cursor-not-allowed min-h-[44px] whitespace-nowrap"
+                >
+                  <Upload className="h-4 w-4" aria-hidden="true" />
+                  <span>Subir fotografías (deshabilitado)</span>
+                </button>
+              ) : (
+                <label className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg bg-[#0F1E36] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1A2F50] transition-colors min-h-[44px] whitespace-nowrap">
+                  <Upload className="h-4 w-4" aria-hidden="true" />
+                  <span>
+                    {uploadingPhoto ? `Guardando (${uploadProgress}%)...` : 'Subir fotografías'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    disabled={uploadingPhoto || uploadedPhotos.length >= maxPhotos}
+                    onChange={(e) => void handlePhotoUpload(e)}
+                    className="sr-only"
+                  />
+                </label>
+              )}
             </div>
+
+            {isLocalPreview && (
+              <p className="rounded-lg bg-[#F8FAFC] border border-[#DCE3EC] px-3.5 py-2.5 text-xs text-[#475569]">
+                {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE}
+              </p>
+            )}
 
             {uploadingPhoto && (
               <div className="space-y-1.5">
@@ -1155,15 +1257,17 @@ export const PublishPage: React.FC = () => {
                     />
                     <button
                       type="button"
+                      disabled={isLocalPreview}
+                      title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : 'Eliminar fotografía'}
                       onClick={() => void handleRemovePhoto(idx)}
-                      className="absolute top-2 right-2 rounded-md bg-[#0F1E36]/80 p-1.5 text-white hover:bg-[#C2410C]"
+                      className="absolute top-2 right-2 rounded-md bg-[#0F1E36]/80 p-1.5 text-white hover:bg-[#C2410C] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-[#0F1E36]/80"
                       aria-label="Eliminar fotografía"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                     {idx === 0 && (
                       <span className="absolute bottom-2 left-2 rounded bg-[#0F1E36]/85 px-2 py-0.5 text-[10px] font-semibold text-white">
-                        Portada
+                        {isLocalPreview ? 'Portada (demo)' : 'Portada'}
                       </span>
                     )}
                   </div>
@@ -1336,8 +1440,9 @@ export const PublishPage: React.FC = () => {
                 <h3>Información privada de verificación</h3>
               </div>
               <p className="text-xs text-[#64748B]">
-                Estos datos se guardan en una subcolección privada aislada y nunca se muestran al
-                público.
+                {isLocalPreview
+                  ? 'En la aplicación conectada estos datos permanecen privados y nunca se muestran al público. En modo previsualización no se almacena ningún dato.'
+                  : 'Estos datos se guardan en una subcolección privada aislada y nunca se muestran al público.'}
               </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1523,6 +1628,13 @@ export const PublishPage: React.FC = () => {
           </p>
         )}
 
+        {isLocalPreview && step >= 5 && (
+          <p className="rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] px-4 py-3 text-xs text-[#475569]">
+            {LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE} No se guardará ningún borrador ni se publicará
+            ningún vehículo real.
+          </p>
+        )}
+
         {/* Barra de navegación del asistente */}
         <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
           <div className="flex items-center gap-2.5">
@@ -1549,12 +1661,19 @@ export const PublishPage: React.FC = () => {
             {step >= 5 && (
               <button
                 type="button"
-                disabled={savingDraft || submitting || uploadingPhoto}
+                disabled={savingDraft || submitting || uploadingPhoto || isLocalPreview}
+                title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
                 onClick={() => void handleSaveDraft()}
-                className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#0F1E36] bg-white px-5 py-3 text-sm font-semibold text-[#0F1E36] hover:bg-[#EDF1F7] disabled:opacity-60 min-h-[46px]"
+                className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#0F1E36] bg-white px-5 py-3 text-sm font-semibold text-[#0F1E36] hover:bg-[#EDF1F7] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white min-h-[46px]"
               >
                 <Save className="h-4 w-4" aria-hidden="true" />
-                <span>{savingDraft ? 'Guardando borrador...' : 'Guardar como borrador'}</span>
+                <span>
+                  {savingDraft
+                    ? 'Guardando borrador...'
+                    : isLocalPreview
+                      ? 'Guardar borrador (deshabilitado)'
+                      : 'Guardar como borrador'}
+                </span>
               </button>
             )}
 
@@ -1571,15 +1690,20 @@ export const PublishPage: React.FC = () => {
             ) : (
               <button
                 type="submit"
-                disabled={submitting || savingDraft || uploadingPhoto || !declarationAccepted}
-                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#C2410C] px-7 py-3 text-sm font-semibold text-white hover:bg-[#9A3412] disabled:opacity-50 transition-colors min-h-[46px]"
+                disabled={
+                  submitting || savingDraft || uploadingPhoto || !declarationAccepted || isLocalPreview
+                }
+                title={isLocalPreview ? LOCAL_PREVIEW_ACTION_DISABLED_MESSAGE : undefined}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#C2410C] px-7 py-3 text-sm font-semibold text-white hover:bg-[#9A3412] disabled:opacity-50 disabled:cursor-not-allowed transition-colors min-h-[46px]"
               >
                 <span>
-                  {submitting
-                    ? 'Enviando anuncio...'
-                    : isAdmin && publishDirect
-                      ? 'Publicar ahora en directo'
-                      : 'Enviar definitivamente a revisión'}
+                  {isLocalPreview
+                    ? 'Envío deshabilitado en previsualización'
+                    : submitting
+                      ? 'Enviando anuncio...'
+                      : isAdmin && publishDirect
+                        ? 'Publicar ahora en directo'
+                        : 'Enviar definitivamente a revisión'}
                 </span>
               </button>
             )}
