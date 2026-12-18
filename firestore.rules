@@ -48,23 +48,43 @@ service cloud.firestore {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
 
-    // Administrador propietario único (único autorizado para conceder/revocar administradores)
+    function isValidYouTubeVideoId(videoId) {
+      return videoId is string && videoId.matches('^$|^[a-zA-Z0-9_\\-]{11}$');
+    }
+
+    // Administrador propietario único (único autorizado para configuración global y gestión de admins)
     function isOwnerAdmin() {
       return isVerifiedUser()
         && request.auth.token.email == 'stuntmanparts@gmail.com';
     }
 
-    // Administrador propietario o administrador delegado registrado en /admins/{uid}
+    // Administrador propietario o administrador delegado con correo verificado, registro en /admins y cuenta activa en /users
     function isAdmin() {
       return isOwnerAdmin()
         || (isVerifiedUser()
-            && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+            && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active');
     }
 
     function isActiveUserAccount() {
       return isVerifiedUser()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    // Helper para exigir que la operación principal crea un registro de auditoría atómico y coincidente
+    function hasMatchingAfterAuditLog(logId, expectedRole, expectedAction, expectedTargetType, expectedTargetId) {
+      return isValidId(logId)
+        && !exists(/databases/$(database)/documents/auditLogs/$(logId))
+        && existsAfter(/databases/$(database)/documents/auditLogs/$(logId))
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.id == logId
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.actorId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.actorRole == expectedRole
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.action == expectedAction
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.targetType == expectedTargetType
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.targetId == expectedTargetId
+        && getAfter(/databases/$(database)/documents/auditLogs/$(logId)).data.createdAt == request.time;
     }
 
     // ==================== HELPERS DE REGLAS DE NEGOCIO ====================
@@ -91,7 +111,6 @@ service cloud.firestore {
     }
 
     // Fórmula anti-sniping exacta basada exclusivamente en request.time del servidor.
-    // Usa Timestamp + Duration (operación nativa de Firestore Rules v2).
     function isValidBidEndsAt(existingEndsAt, incomingEndsAt) {
       let windowSec = getAntiSnipingWindowSec();
       let extSec = getAntiSnipingExtensionSec();
@@ -119,7 +138,18 @@ service cloud.firestore {
         && amount >= getAuctionReservePrice(auctionId);
     }
 
-    // ==================== VALIDADORES EXHAUSTIVOS DE LISTAS ====================
+    // Validación de historial de versiones al reenviar una subasta rechazada
+    function isValidVersionLink(data, expectedSellerId) {
+      return (data.previousVersionId == '' && data.version == 1)
+        || (data.previousVersionId != ''
+            && isValidId(data.previousVersionId)
+            && exists(/databases/$(database)/documents/auctions/$(data.previousVersionId))
+            && get(/databases/$(database)/documents/auctions/$(data.previousVersionId)).data.sellerId == expectedSellerId
+            && get(/databases/$(database)/documents/auctions/$(data.previousVersionId)).data.status == 'rejected'
+            && data.version == get(/databases/$(database)/documents/auctions/$(data.previousVersionId)).data.version + 1);
+    }
+
+    // ==================== VALIDADORES EXHAUSTIVOS DE LISTAS Y MEDIA ====================
 
     function isValidHighlightItem(items, idx) {
       return items.size() <= idx
@@ -172,6 +202,12 @@ service cloud.firestore {
         && isValidGalleryItem(items, 11);
     }
 
+    function isMatchingDataUrlMime(dataUrl, mimeType) {
+      return (mimeType == 'image/jpeg' && dataUrl.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'))
+        || (mimeType == 'image/png' && dataUrl.matches('^data:image/png;base64,[A-Za-z0-9+/=]+$'))
+        || (mimeType == 'image/webp' && dataUrl.matches('^data:image/webp;base64,[A-Za-z0-9+/=]+$'));
+    }
+
     // ==================== VALIDADORES DE ENTIDADES ====================
 
     function isValidUserAccount(data, userId) {
@@ -180,7 +216,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'email', 'displayName', 'photoURL', 'phone', 'city', 'province',
-          'role', 'accountType', 'status', 'suspendedReason', 'createdAt', 'updatedAt'
+          'role', 'accountType', 'status', 'suspendedReason', 'lastAdminAuditLogId',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
         && data.uid == userId
@@ -191,6 +228,7 @@ service cloud.firestore {
         && isValidOptionalString(data, 'city', 80)
         && isValidOptionalString(data, 'province', 80)
         && isValidOptionalString(data, 'suspendedReason', 300)
+        && isValidOptionalString(data, 'lastAdminAuditLogId', 128)
         && data.role == 'user'
         && data.accountType in ['standard', 'pro']
         && data.status in ['active', 'suspended']
@@ -212,12 +250,14 @@ service cloud.firestore {
     }
 
     function isValidAdminRecord(data, userId) {
-      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'auditLogId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'auditLogId', 'createdAt'])
         && isValidId(data.uid)
         && data.uid == userId
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && isValidId(data.grantedBy)
+        && isValidId(data.auditLogId)
+        && data.auditLogId.matches('^log_adm_grant_[a-zA-Z0-9_\\-]+$')
         && data.createdAt is timestamp;
     }
 
@@ -225,7 +265,11 @@ service cloud.firestore {
       return data.keys().hasAll([
           'id', 'slug', 'title', 'make', 'model', 'year', 'mileageKm', 'category',
           'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
-          'description', 'highlights', 'coverImage', 'galleryImages', 'sellerId', 'sellerName',
+          'description', 'highlights', 'coverImage', 'galleryImages', 'youtubeVideoId',
+          'itvStatus', 'mechanicalStatus', 'engineStartStatus', 'drivableStatus',
+          'pickupCondition', 'conditionNotes', 'sellerDeclarationAccepted',
+          'sellerDeclarationUserId', 'version', 'previousVersionId',
+          'sellerId', 'sellerName',
           'startingPrice', 'minIncrement', 'currentBid', 'bidCount', 'highestBidderId',
           'highestBidderName', 'lastBidId', 'hasReserve', 'reserveMet', 'status',
           'featured', 'promoted', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'
@@ -233,7 +277,11 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'slug', 'title', 'make', 'model', 'year', 'mileageKm', 'category',
           'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
-          'description', 'highlights', 'coverImage', 'galleryImages', 'sellerId', 'sellerName',
+          'description', 'highlights', 'coverImage', 'galleryImages', 'youtubeVideoId',
+          'itvStatus', 'mechanicalStatus', 'engineStartStatus', 'drivableStatus',
+          'pickupCondition', 'conditionNotes', 'sellerDeclarationAccepted',
+          'sellerDeclarationUserId', 'sellerDeclarationAt', 'version', 'previousVersionId',
+          'sellerId', 'sellerName',
           'startingPrice', 'minIncrement', 'currentBid', 'bidCount', 'highestBidderId',
           'highestBidderName', 'lastBidId', 'hasReserve', 'reserveMet', 'status',
           'featured', 'promoted', 'cancelReason', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'
@@ -258,6 +306,18 @@ service cloud.firestore {
         && isValidImageUrl(data.coverImage)
         && isValidGalleryImagesList(data.galleryImages)
         && data.coverImage == data.galleryImages[0]
+        && isValidYouTubeVideoId(data.youtubeVideoId)
+        && data.itvStatus in ['en_vigor', 'caducada', 'sin_itv', 'desconocido']
+        && data.mechanicalStatus in ['funciona_correctamente', 'averiado', 'funciona_con_averias', 'desconocido']
+        && data.engineStartStatus in ['arranca', 'no_arranca', 'no_comprobado']
+        && data.drivableStatus in ['se_desplaza', 'no_se_desplaza', 'no_comprobado']
+        && data.pickupCondition in ['comprador', 'entrega_vendedor', 'acordar']
+        && data.conditionNotes is string && data.conditionNotes.size() <= 2000
+        && data.sellerDeclarationAccepted is bool
+        && data.sellerDeclarationUserId is string && data.sellerDeclarationUserId.size() <= 128
+        && (!('sellerDeclarationAt' in data) || data.sellerDeclarationAt is timestamp)
+        && data.version is int && data.version >= 1 && data.version <= 50
+        && data.previousVersionId is string && (data.previousVersionId == '' || isValidId(data.previousVersionId))
         && isValidId(data.sellerId)
         && data.sellerName is string && data.sellerName.size() >= 2 && data.sellerName.size() <= 80
         && data.startingPrice is number && data.startingPrice >= 100 && data.startingPrice <= 20000000
@@ -269,7 +329,7 @@ service cloud.firestore {
         && data.lastBidId is string && data.lastBidId.size() <= 128
         && data.hasReserve is bool
         && data.reserveMet is bool
-        && data.status in ['pending_review', 'active', 'ended_sold', 'ended_no_sale', 'rejected', 'cancelled']
+        && data.status in ['draft', 'pending_review', 'active', 'ended_sold', 'ended_no_sale', 'rejected', 'cancelled']
         && data.featured is bool
         && data.promoted is bool
         && isValidOptionalString(data, 'cancelReason', 500)
@@ -277,6 +337,66 @@ service cloud.firestore {
         && data.endsAt is timestamp
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidApprovedSnapshot(data, auctionId) {
+      return data.keys().hasAll([
+          'auctionId', 'version', 'previousVersionId', 'title', 'make', 'model', 'year',
+          'mileageKm', 'category', 'fuel', 'transmission', 'powerHp', 'exteriorColor',
+          'location', 'province', 'description', 'highlights', 'coverImage', 'galleryImages',
+          'youtubeVideoId', 'itvStatus', 'mechanicalStatus', 'engineStartStatus',
+          'drivableStatus', 'pickupCondition', 'conditionNotes', 'startingPrice',
+          'minIncrement', 'hasReserve', 'sellerId', 'sellerDeclarationAccepted',
+          'sellerDeclarationUserId', 'approvedBy', 'approvedByName', 'approvedAt'
+        ])
+        && data.keys().hasOnly([
+          'auctionId', 'version', 'previousVersionId', 'title', 'make', 'model', 'year',
+          'mileageKm', 'category', 'fuel', 'transmission', 'powerHp', 'exteriorColor',
+          'location', 'province', 'description', 'highlights', 'coverImage', 'galleryImages',
+          'youtubeVideoId', 'itvStatus', 'mechanicalStatus', 'engineStartStatus',
+          'drivableStatus', 'pickupCondition', 'conditionNotes', 'startingPrice',
+          'minIncrement', 'hasReserve', 'sellerId', 'sellerDeclarationAccepted',
+          'sellerDeclarationUserId', 'approvedBy', 'approvedByName', 'approvedAt'
+        ])
+        && data.auctionId == auctionId
+        && data.approvedBy == request.auth.uid
+        && data.approvedByName is string && data.approvedByName.size() >= 1 && data.approvedByName.size() <= 80
+        && data.approvedAt == request.time
+        && data.sellerDeclarationAccepted == true;
+    }
+
+    function snapshotMatchesAuction(snap, auc) {
+      return snap.version == auc.version
+        && snap.previousVersionId == auc.previousVersionId
+        && snap.title == auc.title
+        && snap.make == auc.make
+        && snap.model == auc.model
+        && snap.year == auc.year
+        && snap.mileageKm == auc.mileageKm
+        && snap.category == auc.category
+        && snap.fuel == auc.fuel
+        && snap.transmission == auc.transmission
+        && snap.powerHp == auc.powerHp
+        && snap.exteriorColor == auc.exteriorColor
+        && snap.location == auc.location
+        && snap.province == auc.province
+        && snap.description == auc.description
+        && snap.highlights == auc.highlights
+        && snap.coverImage == auc.coverImage
+        && snap.galleryImages == auc.galleryImages
+        && snap.youtubeVideoId == auc.youtubeVideoId
+        && snap.itvStatus == auc.itvStatus
+        && snap.mechanicalStatus == auc.mechanicalStatus
+        && snap.engineStartStatus == auc.engineStartStatus
+        && snap.drivableStatus == auc.drivableStatus
+        && snap.pickupCondition == auc.pickupCondition
+        && snap.conditionNotes == auc.conditionNotes
+        && snap.startingPrice == auc.startingPrice
+        && snap.minIncrement == auc.minIncrement
+        && snap.hasReserve == auc.hasReserve
+        && snap.sellerId == auc.sellerId
+        && snap.sellerDeclarationAccepted == auc.sellerDeclarationAccepted
+        && snap.sellerDeclarationUserId == auc.sellerDeclarationUserId;
     }
 
     function isValidAuctionPrivateDetails(data, auctionId) {
@@ -361,14 +481,14 @@ service cloud.firestore {
           'antiSnipingWindowSeconds', 'antiSnipingExtensionSeconds', 'minBidIncrementEur',
           'commissionsEnabled', 'buyerCommissionEur', 'sellerCommissionEur',
           'featuredListingsEnabled', 'promotedListingsEnabled', 'proAccountsEnabled',
-          'updatedAt', 'updatedBy'
+          'lastAuditLogId', 'updatedAt', 'updatedBy'
         ])
         && data.keys().hasOnly([
           'platformName', 'requireAdminApproval', 'defaultAuctionDurationDays',
           'antiSnipingWindowSeconds', 'antiSnipingExtensionSeconds', 'minBidIncrementEur',
           'commissionsEnabled', 'buyerCommissionEur', 'sellerCommissionEur',
           'featuredListingsEnabled', 'promotedListingsEnabled', 'proAccountsEnabled',
-          'updatedAt', 'updatedBy'
+          'lastAuditLogId', 'updatedAt', 'updatedBy'
         ])
         && data.platformName is string && data.platformName.size() >= 2 && data.platformName.size() <= 60
         && data.requireAdminApproval is bool
@@ -382,6 +502,8 @@ service cloud.firestore {
         && data.featuredListingsEnabled is bool
         && data.promotedListingsEnabled is bool
         && data.proAccountsEnabled is bool
+        && isValidId(data.lastAuditLogId)
+        && data.lastAuditLogId.matches('^log_cfg_[a-zA-Z0-9_\\-]+$')
         && data.updatedAt is timestamp
         && isValidId(data.updatedBy);
     }
@@ -412,8 +534,8 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && isValidId(data.auctionId)
         && data.dataUrl is string && data.dataUrl.size() >= 30 && data.dataUrl.size() <= 450000
-        && data.dataUrl.matches('^data:image/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$')
         && data.mimeType in ['image/jpeg', 'image/webp', 'image/png']
+        && isMatchingDataUrlMime(data.dataUrl, data.mimeType)
         && data.createdAt is timestamp;
     }
 
@@ -424,19 +546,23 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
 
-      // Registro inicial: rol SIEMPRE 'user', estado 'active', cuenta 'standard'
+      // Registro inicial obligatorio con registro atómico en /auditLogs/log_reg_{userId}
       allow create: if isVerifiedUser()
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserAccount(incoming(), userId)
+        && !('lastAdminAuditLogId' in incoming())
         && incoming().email == request.auth.token.email
         && incoming().role == 'user'
         && incoming().accountType == 'standard'
         && incoming().status == 'active'
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && hasMatchingAfterAuditLog('log_reg_' + userId, 'user', 'user_registered', 'user', userId);
 
-      // Actualización dividida por acciones: el usuario jamás puede modificar role, status ni accountType
+      // Actualización dividida por acciones:
+      // - Admin activo (propietario sobre cualquiera excepto propietario; delegado solo sobre usuarios estándar) con auditoría obligatoria
+      // - Propietario de cuenta activa sobre campos de perfil propios (jamás role, status ni accountType)
       allow update: if isVerifiedUser()
         && isValidId(userId)
         && isValidUserAccount(incoming(), userId)
@@ -448,11 +574,33 @@ service cloud.firestore {
         && (
           (isAdmin()
             && existing().email != 'stuntmanparts@gmail.com'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'suspendedReason', 'accountType', 'updatedAt']))
+            && (isOwnerAdmin() || !exists(/databases/$(database)/documents/admins/$(userId)))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'suspendedReason', 'accountType', 'lastAdminAuditLogId', 'updatedAt'
+            ])
+            && (
+              incoming().status != existing().status
+              || incoming().accountType != existing().accountType
+              || incoming().get('suspendedReason', '') != existing().get('suspendedReason', '')
+            )
+            && 'lastAdminAuditLogId' in incoming()
+            && incoming().lastAdminAuditLogId.matches('^log_usr_[a-zA-Z0-9_\\-]+$')
+            && (!('lastAdminAuditLogId' in existing()) || incoming().lastAdminAuditLogId != existing().lastAdminAuditLogId)
+            && hasMatchingAfterAuditLog(
+              incoming().lastAdminAuditLogId,
+              'admin',
+              incoming().status != existing().status
+                ? (incoming().status == 'suspended' ? 'user_suspended' : 'user_reactivated')
+                : 'user_updated',
+              'user',
+              userId
+            ))
           ||
           (isOwner(userId)
             && existing().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'phone', 'city', 'province', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoURL', 'phone', 'city', 'province', 'updatedAt'
+            ]))
         );
 
       allow delete: if false;
@@ -492,7 +640,6 @@ service cloud.firestore {
                     && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId)))
               ))
             ||
-            // Notificación de sobrepuja: SOLO al anterior máximo pujador real, vinculada 1-a-1 a la nueva puja
             (incoming().type == 'outbid'
               && isActiveUserAccount()
               && 'auctionId' in incoming()
@@ -505,7 +652,6 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.updatedAt == request.time
               && notificationId == 'outbid_' + getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.lastBidId)
             ||
-            // Confirmación propia de puja: vinculada 1-a-1 a la puja atómica del mismo usuario
             (isOwner(userId)
               && isActiveUserAccount()
               && incoming().type == 'bid_placed'
@@ -552,7 +698,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 3. Registro de administradores (SOLO el administrador propietario puede conceder o revocar)
+    // 3. Registro de administradores (SOLO el administrador propietario puede conceder o revocar, con auditoría obligatoria)
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -562,12 +708,22 @@ service cloud.firestore {
         && isValidAdminRecord(incoming(), userId)
         && incoming().grantedBy == request.auth.uid
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/users/$(userId));
+        && exists(/databases/$(database)/documents/users/$(userId))
+        && hasMatchingAfterAuditLog(incoming().auditLogId, 'admin', 'admin_granted', 'admin', userId);
       allow update: if false;
-      allow delete: if isOwnerAdmin() && isValidId(userId) && userId != request.auth.uid;
+      allow delete: if isOwnerAdmin()
+        && isValidId(userId)
+        && userId != request.auth.uid
+        && hasMatchingAfterAuditLog(
+          'auditLogId' in existing() ? ('rev_' + existing().auditLogId) : ('rev_legacy_' + userId),
+          'admin',
+          'admin_revoked',
+          'admin',
+          userId
+        );
     }
 
-    // 4. Subastas de vehículos
+    // 4. Subastas de vehículos (política estricta de inmutabilidad: draft -> pending_review [CONGELADO] -> active [INMUTABLE])
     match /auctions/{auctionId} {
       allow get: if isValidId(auctionId) && (
         existing().status in ['active', 'ended_sold', 'ended_no_sale']
@@ -578,7 +734,7 @@ service cloud.firestore {
         || (isSignedIn() && existing().sellerId == request.auth.uid)
         || isAdmin();
 
-      // Publicación: respeta requireAdminApproval de platformSettings/config
+      // Creación: borrador editable OR envío directo con declaración obligatoria, versión válida y auditoría atómica
       allow create: if isVerifiedUser()
         && isValidId(auctionId)
         && isValidAuction(incoming(), auctionId)
@@ -594,50 +750,83 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().endsAt > request.time
         && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details)
+        && isValidVersionLink(incoming(), incoming().sellerId)
         && (
+          // Ruta A: Creación de borrador privado (aún sin declaración definitiva)
+          (incoming().status == 'draft'
+            && incoming().sellerId == request.auth.uid
+            && isActiveUserAccount()
+            && incoming().sellerDeclarationAccepted == false
+            && incoming().sellerDeclarationUserId == ''
+            && !('sellerDeclarationAt' in incoming()))
+          ||
+          // Ruta B: Envío directo por administrador (incluyendo catálogo inicial)
           (isAdmin()
             && incoming().sellerId in [request.auth.uid, 'house_autosubastas']
-            && incoming().status in ['pending_review', 'active'])
+            && incoming().status in ['pending_review', 'active']
+            && incoming().sellerDeclarationAccepted == true
+            && incoming().sellerDeclarationUserId == request.auth.uid
+            && 'sellerDeclarationAt' in incoming()
+            && incoming().sellerDeclarationAt == request.time
+            && (incoming().status != 'active' || existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/snapshots/approved))
+            && hasMatchingAfterAuditLog('log_sub_' + auctionId, 'admin', 'auction_submitted', 'auction', auctionId))
           ||
+          // Ruta C: Envío directo por vendedor activo (declaración obligatoria + auditoría obligatoria)
           (isActiveUserAccount()
             && incoming().sellerId == request.auth.uid
-            && incoming().status == (requiresAdminApproval() ? 'pending_review' : 'active'))
+            && incoming().status == (requiresAdminApproval() ? 'pending_review' : 'active')
+            && incoming().sellerDeclarationAccepted == true
+            && incoming().sellerDeclarationUserId == request.auth.uid
+            && 'sellerDeclarationAt' in incoming()
+            && incoming().sellerDeclarationAt == request.time
+            && (incoming().status != 'active' || existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/snapshots/approved))
+            && hasMatchingAfterAuditLog('log_sub_' + auctionId, 'user', 'auction_submitted', 'auction', auctionId))
         );
 
-      // Actualización basada en acciones con transiciones estrictas y bloqueo de estados terminales
+      // Actualización con inmutabilidad completa tras envío a revisión:
+      // - draft: el vendedor puede editar y enviar a revisión (con declaración + auditoría)
+      // - pending_review: CONGELADO (ni vendedor ni admin pueden alterar datos del vehículo, reserva, fotos o vídeo)
+      // - active: INMUTABLE (solo pujas atómicas, anti-sniping, cierre, cancelación o flags featured/promoted)
+      // - rejected / cancelled / ended_*: TERMINALES (para corregir un rechazo se crea una nueva versión)
       allow update: if isVerifiedUser()
         && isValidId(auctionId)
         && isValidAuction(incoming(), auctionId)
         && incoming().id == existing().id
         && incoming().slug == existing().slug
         && incoming().sellerId == existing().sellerId
+        && incoming().version == existing().version
+        && incoming().previousVersionId == existing().previousVersionId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Acción 1a (Admin): aprobar subasta pendiente -> active
+          // Acción 1a (Admin activo): aprobar subasta pendiente -> active + instantánea inmutable + auditoría obligatoria
           (isAdmin()
             && existing().status == 'pending_review'
             && incoming().status == 'active'
             && incoming().endsAt > request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'startsAt', 'endsAt', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'startsAt', 'endsAt', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/snapshots/approved)
+            && hasMatchingAfterAuditLog('log_approve_' + auctionId, 'admin', 'auction_approve', 'auction', auctionId))
           ||
-          // Acción 1b (Admin): rechazar subasta pendiente -> rejected (estado terminal)
+          // Acción 1b (Admin activo): rechazar subasta pendiente -> rejected (terminal) + auditoría obligatoria
           (isAdmin()
             && existing().status == 'pending_review'
             && incoming().status == 'rejected'
             && 'cancelReason' in incoming()
             && incoming().cancelReason.size() >= 5
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt'])
+            && hasMatchingAfterAuditLog('log_reject_' + auctionId, 'admin', 'auction_reject', 'auction', auctionId))
           ||
-          // Acción 1c (Admin): cancelar subasta activa con motivo justificado -> cancelled (estado terminal)
+          // Acción 1c (Admin activo): cancelar subasta activa -> cancelled (terminal) + auditoría obligatoria
           (isAdmin()
             && existing().status == 'active'
             && incoming().status == 'cancelled'
             && 'cancelReason' in incoming()
             && incoming().cancelReason.size() >= 5
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt'])
+            && hasMatchingAfterAuditLog('log_cancel_' + auctionId, 'admin', 'auction_cancel', 'auction', auctionId))
           ||
-          // Acción 1d (Admin): destacados/promocionados (sin poder modificar status ni reserveMet)
+          // Acción 1d (Admin activo): destacados/promocionados (jamás altera datos del vehículo ni estado)
           (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['featured', 'promoted', 'updatedAt'])
             && (
@@ -647,7 +836,7 @@ service cloud.firestore {
                   && incoming().promoted == false)
             ))
           ||
-          // Acción 2 (Puja atómica): validación de plazo, incremento, anti-sniping exacto y reserva automática
+          // Acción 2 (Puja atómica): plazo, incremento, anti-sniping exacto, reserva automática y auditoría obligatoria
           (existing().status == 'active'
             && request.time < existing().endsAt
             && request.auth.uid != existing().sellerId
@@ -664,7 +853,8 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId))
             && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId)).data.amount == incoming().currentBid
             && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId)).data.bidderId == request.auth.uid
-            && incoming().reserveMet == computeExpectedReserveMet(auctionId, existing().hasReserve, incoming().currentBid))
+            && incoming().reserveMet == computeExpectedReserveMet(auctionId, existing().hasReserve, incoming().currentBid)
+            && hasMatchingAfterAuditLog('log_bid_' + incoming().lastBidId, 'user', 'bid_placed', 'auction', auctionId))
           ||
           // Acción 3 (Finalización validada por reloj del servidor y precio de reserva real)
           (existing().status == 'active'
@@ -673,22 +863,90 @@ service cloud.firestore {
             && incoming().reserveMet == computeExpectedReserveMet(auctionId, existing().hasReserve, existing().currentBid)
             && incoming().status == ((existing().bidCount > 0 && (!existing().hasReserve || incoming().reserveMet)) ? 'ended_sold' : 'ended_no_sale'))
           ||
-          // Acción 4 (Vendedor mientras está pendiente de revisión)
-          (existing().status == 'pending_review'
+          // Acción 4a (Vendedor editando su BORRADOR exclusivamente: draft -> draft)
+          (existing().status == 'draft'
+            && incoming().status == 'draft'
             && existing().sellerId == request.auth.uid
             && isActiveUserAccount()
+            && incoming().sellerDeclarationAccepted == false
+            && incoming().sellerDeclarationUserId == ''
+            && !('sellerDeclarationAt' in incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'description', 'highlights', 'location', 'province', 'startingPrice', 'minIncrement', 'hasReserve', 'updatedAt'
+              'title', 'make', 'model', 'year', 'mileageKm', 'category',
+              'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
+              'description', 'highlights', 'coverImage', 'galleryImages', 'youtubeVideoId',
+              'itvStatus', 'mechanicalStatus', 'engineStartStatus', 'drivableStatus',
+              'pickupCondition', 'conditionNotes', 'startingPrice', 'minIncrement',
+              'hasReserve', 'startsAt', 'endsAt', 'updatedAt'
             ])
             && (
               (incoming().hasReserve == true && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice > 0)
               || (incoming().hasReserve == false && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice == 0)
             ))
+          ||
+          // Acción 4b (Vendedor enviando su BORRADOR a revisión: draft -> pending_review/active + declaración + auditoría obligatoria)
+          (existing().status == 'draft'
+            && existing().sellerId == request.auth.uid
+            && isActiveUserAccount()
+            && incoming().endsAt > request.time
+            && incoming().sellerDeclarationAccepted == true
+            && incoming().sellerDeclarationUserId == request.auth.uid
+            && 'sellerDeclarationAt' in incoming()
+            && incoming().sellerDeclarationAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'make', 'model', 'year', 'mileageKm', 'category',
+              'fuel', 'transmission', 'powerHp', 'exteriorColor', 'location', 'province',
+              'description', 'highlights', 'coverImage', 'galleryImages', 'youtubeVideoId',
+              'itvStatus', 'mechanicalStatus', 'engineStartStatus', 'drivableStatus',
+              'pickupCondition', 'conditionNotes', 'sellerDeclarationAccepted',
+              'sellerDeclarationUserId', 'sellerDeclarationAt',
+              'startingPrice', 'minIncrement', 'hasReserve', 'status', 'startsAt', 'endsAt', 'updatedAt'
+            ])
+            && (
+              (incoming().hasReserve == true && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice > 0)
+              || (incoming().hasReserve == false && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice == 0)
+            )
+            && (
+              (isAdmin()
+                && incoming().status in ['pending_review', 'active']
+                && (incoming().status != 'active' || existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/snapshots/approved))
+                && hasMatchingAfterAuditLog('log_sub_' + auctionId, 'admin', 'auction_submitted', 'auction', auctionId))
+              ||
+              (incoming().status == (requiresAdminApproval() ? 'pending_review' : 'active')
+                && (incoming().status != 'active' || existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/snapshots/approved))
+                && hasMatchingAfterAuditLog('log_sub_' + auctionId, 'user', 'auction_submitted', 'auction', auctionId))
+            ))
         );
 
       allow delete: if false;
 
-      // Subcolección privada: precio de reserva confidencial, bastidor y teléfono (SOLO vendedor o admin)
+      // Subcolección de instantánea inmutable de aprobación (congelada para siempre)
+      match /snapshots/{snapshotId} {
+        allow get: if isValidId(auctionId) && snapshotId == 'approved'
+          && (
+            get(/databases/$(database)/documents/auctions/$(auctionId)).data.status in ['active', 'ended_sold', 'ended_no_sale']
+            || (isSignedIn() && get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId == request.auth.uid)
+            || isAdmin()
+          );
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(auctionId)
+          && snapshotId == 'approved'
+          && isValidApprovedSnapshot(incoming(), auctionId)
+          && existsAfter(/databases/$(database)/documents/auctions/$(auctionId))
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'active'
+          && snapshotMatchesAuction(incoming(), getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data)
+          && (
+            isAdmin()
+            || (isActiveUserAccount()
+                && !requiresAdminApproval()
+                && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId == request.auth.uid)
+          );
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Subcolección privada: precio de reserva confidencial, bastidor y teléfono (SOLO editable en draft; congelada al enviar a revisión)
       match /private/{docId} {
         allow get: if isValidId(auctionId) && docId == 'details'
           && (isAdmin() || (isSignedIn() && existing().sellerId == request.auth.uid));
@@ -718,19 +976,14 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
+            // El administrador solo puede anotar moderationNotes (jamás alterar el precio de reserva)
             (isAdmin()
-              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'pending_review'
-              && incoming().diff(existing()).affectedKeys().hasOnly(['moderationNotes', 'reservePrice', 'updatedAt'])
-              && (
-                (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == true && incoming().reservePrice > 0)
-                || (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == false && incoming().reservePrice == 0)
-              ))
-            || (isAdmin()
-              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status != 'pending_review'
               && incoming().diff(existing()).affectedKeys().hasOnly(['moderationNotes', 'updatedAt']))
-            || (existing().sellerId == request.auth.uid
+            ||
+            // El vendedor solo puede editar detalles privados mientras el anuncio esté en estado draft
+            (existing().sellerId == request.auth.uid
               && isActiveUserAccount()
-              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'pending_review'
+              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'draft'
               && incoming().diff(existing()).affectedKeys().hasOnly(['reservePrice', 'vin', 'registrationPlate', 'sellerPhone', 'updatedAt'])
               && (
                 (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == true && incoming().reservePrice > 0)
@@ -795,24 +1048,27 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 6. Configuración global de la plataforma y módulos económicos futuros
+    // 6. Configuración global de la plataforma — SOLO administrador propietario + auditoría obligatoria
     match /platformSettings/{settingId} {
       allow get: if settingId == 'config';
       allow list: if false;
-      allow create: if isAdmin()
+      allow create: if isOwnerAdmin()
         && settingId == 'config'
         && isValidPlatformSettings(incoming())
         && incoming().updatedBy == request.auth.uid
-        && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
+        && incoming().updatedAt == request.time
+        && hasMatchingAfterAuditLog(incoming().lastAuditLogId, 'admin', 'settings_updated', 'platformSettings', 'config');
+      allow update: if isOwnerAdmin()
         && settingId == 'config'
         && isValidPlatformSettings(incoming())
         && incoming().updatedBy == request.auth.uid
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (!('lastAuditLogId' in existing()) || incoming().lastAuditLogId != existing().lastAuditLogId)
+        && hasMatchingAfterAuditLog(incoming().lastAuditLogId, 'admin', 'settings_updated', 'platformSettings', 'config');
       allow delete: if false;
     }
 
-    // 7. Registro histórico inmutable de auditoría (vinculado a operaciones reales)
+    // 7. Registro histórico inmutable de auditoría (vinculación bidireccional a cambios reales)
     match /auditLogs/{logId} {
       allow get: if isValidId(logId) && isSignedIn() && (existing().actorId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().actorId == request.auth.uid || isAdmin());
@@ -821,7 +1077,7 @@ service cloud.firestore {
         && isValidAuditLog(incoming(), logId)
         && incoming().createdAt == request.time
         && (
-          // Registro de alta de cuenta nueva (vinculado 1-a-1 a la creación de /users/{uid})
+          // Alta de usuario nuevo (vinculada 1-a-1 a creación real de /users/{uid})
           (incoming().actorRole == 'user'
             && incoming().action == 'user_registered'
             && incoming().targetType == 'user'
@@ -831,7 +1087,7 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
             && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.createdAt == request.time)
           ||
-          // Registro de puja real (vinculado 1-a-1 a la transacción atómica de puja)
+          // Puja real (vinculada 1-a-1 a la transacción atómica de puja)
           (incoming().actorRole == 'user'
             && incoming().action == 'bid_placed'
             && incoming().targetType == 'auction'
@@ -842,43 +1098,141 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time
             && logId == 'log_bid_' + getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.lastBidId)
           ||
-          // Registro de publicación de vehículo (vinculado 1-a-1 a la creación de /auctions/{targetId})
+          // Envío de vehículo por usuario (creación directa o transición draft -> pending_review/active)
           (incoming().actorRole == 'user'
             && incoming().action == 'auction_submitted'
             && incoming().targetType == 'auction'
             && isActiveUserAccount()
             && logId == 'log_sub_' + incoming().targetId
-            && !exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
             && existsAfter(/databases/$(database)/documents/auctions/$(incoming().targetId))
             && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.sellerId == request.auth.uid
-            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.createdAt == request.time)
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status in ['pending_review', 'active']
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time
+            && (
+              (!exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.createdAt == request.time)
+              || (exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                && get(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'draft')
+            ))
           ||
-          // Acciones administrativas (bloqueadas para usuarios normales)
+          // Acciones administrativas — TODAS demuestran el cambio real comparando estado anterior y posterior
           (incoming().actorRole == 'admin'
             && isAdmin()
             && (
-              (incoming().action in ['auction_submitted', 'auction_approve', 'auction_reject', 'auction_cancel']
+              // Publicación de vehículo por administrador (creación directa o desde borrador)
+              (incoming().action == 'auction_submitted'
                 && incoming().targetType == 'auction'
-                && existsAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)))
-              || (incoming().action in ['user_suspended', 'user_updated']
+                && logId == 'log_sub_' + incoming().targetId
+                && existsAfter(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.sellerId in [request.auth.uid, 'house_autosubastas']
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status in ['pending_review', 'active']
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time
+                && (
+                  (!exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                    && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.createdAt == request.time)
+                  || (exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                    && get(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'draft')
+                ))
+              ||
+              // Aprobación de subasta: pending_review -> active
+              (incoming().action == 'auction_approve'
+                && incoming().targetType == 'auction'
+                && logId == 'log_approve_' + incoming().targetId
+                && exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                && get(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'pending_review'
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'active'
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time)
+              ||
+              // Rechazo de subasta: pending_review -> rejected
+              (incoming().action == 'auction_reject'
+                && incoming().targetType == 'auction'
+                && logId == 'log_reject_' + incoming().targetId
+                && exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                && get(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'pending_review'
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'rejected'
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time)
+              ||
+              // Cancelación de subasta: active -> cancelled
+              (incoming().action == 'auction_cancel'
+                && incoming().targetType == 'auction'
+                && logId == 'log_cancel_' + incoming().targetId
+                && exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+                && get(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'active'
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.status == 'cancelled'
+                && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time)
+              ||
+              // Suspensión de usuario: active -> suspended
+              (incoming().action == 'user_suspended'
                 && incoming().targetType == 'user'
-                && exists(/databases/$(database)/documents/users/$(incoming().targetId)))
-              || (incoming().action == 'settings_updated'
-                && incoming().targetType == 'platformSettings'
-                && incoming().targetId == 'config')
-              || (incoming().action == 'catalog_initialized'
-                && incoming().targetType == 'system'
-                && incoming().targetId == 'initial_catalog')
-              || (incoming().action in ['admin_granted', 'admin_revoked']
+                && logId.matches('^log_usr_[a-zA-Z0-9_\\-]+$')
+                && exists(/databases/$(database)/documents/users/$(incoming().targetId))
+                && get(/databases/$(database)/documents/users/$(incoming().targetId)).data.status == 'active'
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.status == 'suspended'
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.lastAdminAuditLogId == logId
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.updatedAt == request.time)
+              ||
+              // Reactivación de usuario: suspended -> active
+              (incoming().action == 'user_reactivated'
+                && incoming().targetType == 'user'
+                && logId.matches('^log_usr_[a-zA-Z0-9_\\-]+$')
+                && exists(/databases/$(database)/documents/users/$(incoming().targetId))
+                && get(/databases/$(database)/documents/users/$(incoming().targetId)).data.status == 'suspended'
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.status == 'active'
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.lastAdminAuditLogId == logId
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.updatedAt == request.time)
+              ||
+              // Actualización administrativa de usuario (accountType o suspendedReason sin cambio de status)
+              (incoming().action == 'user_updated'
+                && incoming().targetType == 'user'
+                && logId.matches('^log_usr_[a-zA-Z0-9_\\-]+$')
+                && exists(/databases/$(database)/documents/users/$(incoming().targetId))
+                && get(/databases/$(database)/documents/users/$(incoming().targetId)).data.status == getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.status
+                && (
+                  get(/databases/$(database)/documents/users/$(incoming().targetId)).data.accountType != getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.accountType
+                  || get(/databases/$(database)/documents/users/$(incoming().targetId)).data.get('suspendedReason', '') != getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.get('suspendedReason', '')
+                )
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.lastAdminAuditLogId == logId
+                && getAfter(/databases/$(database)/documents/users/$(incoming().targetId)).data.updatedAt == request.time)
+              ||
+              // Cambio de configuración global (solo propietario, vinculado a /platformSettings/config)
+              (incoming().action == 'settings_updated'
                 && isOwnerAdmin()
-                && incoming().targetType == 'admin')
+                && incoming().targetType == 'platformSettings'
+                && incoming().targetId == 'config'
+                && logId.matches('^log_cfg_[a-zA-Z0-9_\\-]+$')
+                && existsAfter(/databases/$(database)/documents/platformSettings/config)
+                && getAfter(/databases/$(database)/documents/platformSettings/config).data.updatedBy == request.auth.uid
+                && getAfter(/databases/$(database)/documents/platformSettings/config).data.updatedAt == request.time
+                && getAfter(/databases/$(database)/documents/platformSettings/config).data.lastAuditLogId == logId)
+              ||
+              // Concesión de administrador (solo propietario, demuestra creación real en /admins/{targetId})
+              (incoming().action == 'admin_granted'
+                && isOwnerAdmin()
+                && incoming().targetType == 'admin'
+                && logId.matches('^log_adm_grant_[a-zA-Z0-9_\\-]+$')
+                && !exists(/databases/$(database)/documents/admins/$(incoming().targetId))
+                && existsAfter(/databases/$(database)/documents/admins/$(incoming().targetId))
+                && getAfter(/databases/$(database)/documents/admins/$(incoming().targetId)).data.auditLogId == logId
+                && getAfter(/databases/$(database)/documents/admins/$(incoming().targetId)).data.createdAt == request.time)
+              ||
+              // Revocación de administrador (solo propietario, demuestra eliminación real en /admins/{targetId})
+              (incoming().action == 'admin_revoked'
+                && isOwnerAdmin()
+                && incoming().targetType == 'admin'
+                && exists(/databases/$(database)/documents/admins/$(incoming().targetId))
+                && !existsAfter(/databases/$(database)/documents/admins/$(incoming().targetId))
+                && logId == (
+                  'auditLogId' in get(/databases/$(database)/documents/admins/$(incoming().targetId)).data
+                    ? ('rev_' + get(/databases/$(database)/documents/admins/$(incoming().targetId)).data.auditLogId)
+                    : ('rev_legacy_' + incoming().targetId)
+                ))
             ))
         );
       allow update: if false;
       allow delete: if false;
     }
 
-    // 8. Media comprimida en plan gratuito (privada mientras el anuncio no esté publicado)
+    // 8. Media comprimida en plan gratuito (editable solo antes o durante borrador; congelada en pending_review y active)
     match /auctionMedia/{mediaId} {
       allow get: if isValidId(mediaId) && (
         (isSignedIn() && existing().ownerId == request.auth.uid)
@@ -898,7 +1252,10 @@ service cloud.firestore {
         && isActiveUserAccount()
         && (
           !exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
-          || get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId == request.auth.uid
+          || (
+            get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId == request.auth.uid
+            && get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.status == 'draft'
+          )
         );
       allow update: if false;
       allow delete: if isVerifiedUser()
@@ -910,7 +1267,7 @@ service cloud.firestore {
             && (
               !('auctionId' in existing())
               || !exists(/databases/$(database)/documents/auctions/$(existing().auctionId))
-              || get(/databases/$(database)/documents/auctions/$(existing().auctionId)).data.status in ['pending_review', 'rejected']
+              || get(/databases/$(database)/documents/auctions/$(existing().auctionId)).data.status in ['draft', 'rejected']
             )
           )
         );

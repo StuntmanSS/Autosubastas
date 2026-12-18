@@ -16,6 +16,7 @@
         "accountType": { "type": "string", "enum": ["standard", "pro"] },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "suspendedReason": { "type": "string", "maxLength": 300 },
+        "lastAdminAuditLogId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -38,19 +39,20 @@
     },
     "AdminRecord": {
       "title": "AdminRecord",
-      "description": "Registro de administradores autorizados; solo gestionado por administradores existentes o el propietario inicial verificado.",
+      "description": "Registro de administradores delegados autorizados; solo gestionado por el administrador propietario verificado.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 160 },
         "grantedBy": { "type": "string", "maxLength": 128 },
+        "auditLogId": { "type": "string", "maxLength": 128, "pattern": "^log_adm_grant_[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "email", "grantedBy", "createdAt"]
+      "required": ["uid", "email", "grantedBy", "auditLogId", "createdAt"]
     },
     "Auction": {
       "title": "Auction",
-      "description": "Anuncio y estado público de una subasta de vehículo (sin precio de reserva ni datos privados del vendedor).",
+      "description": "Anuncio y estado público de una subasta de vehículo. Editable solo en draft; completamente congelado al entrar en pending_review e inmutable en active.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -71,6 +73,18 @@
         "highlights": { "type": "array" },
         "coverImage": { "type": "string", "maxLength": 1000 },
         "galleryImages": { "type": "array" },
+        "youtubeVideoId": { "type": "string", "maxLength": 11, "pattern": "^$|^[a-zA-Z0-9_\\-]{11}$" },
+        "itvStatus": { "type": "string", "enum": ["en_vigor", "caducada", "sin_itv", "desconocido"] },
+        "mechanicalStatus": { "type": "string", "enum": ["funciona_correctamente", "averiado", "funciona_con_averias", "desconocido"] },
+        "engineStartStatus": { "type": "string", "enum": ["arranca", "no_arranca", "no_comprobado"] },
+        "drivableStatus": { "type": "string", "enum": ["se_desplaza", "no_se_desplaza", "no_comprobado"] },
+        "pickupCondition": { "type": "string", "enum": ["comprador", "entrega_vendedor", "acordar"] },
+        "conditionNotes": { "type": "string", "maxLength": 2000 },
+        "sellerDeclarationAccepted": { "type": "boolean" },
+        "sellerDeclarationUserId": { "type": "string", "maxLength": 128 },
+        "sellerDeclarationAt": { "type": "string", "format": "date-time" },
+        "version": { "type": "integer" },
+        "previousVersionId": { "type": "string", "maxLength": 128 },
         "sellerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "sellerName": { "type": "string", "minLength": 2, "maxLength": 80 },
         "startingPrice": { "type": "number" },
@@ -82,7 +96,7 @@
         "lastBidId": { "type": "string", "maxLength": 128 },
         "hasReserve": { "type": "boolean" },
         "reserveMet": { "type": "boolean" },
-        "status": { "type": "string", "enum": ["pending_review", "active", "ended_sold", "ended_no_sale", "rejected", "cancelled"] },
+        "status": { "type": "string", "enum": ["draft", "pending_review", "active", "ended_sold", "ended_no_sale", "rejected", "cancelled"] },
         "featured": { "type": "boolean" },
         "promoted": { "type": "boolean" },
         "cancelReason": { "type": "string", "maxLength": 500 },
@@ -94,10 +108,65 @@
       "required": [
         "id", "slug", "title", "make", "model", "year", "mileageKm", "category",
         "fuel", "transmission", "powerHp", "exteriorColor", "location", "province",
-        "description", "highlights", "coverImage", "galleryImages", "sellerId", "sellerName",
+        "description", "highlights", "coverImage", "galleryImages", "youtubeVideoId",
+        "itvStatus", "mechanicalStatus", "engineStartStatus", "drivableStatus",
+        "pickupCondition", "conditionNotes", "sellerDeclarationAccepted",
+        "sellerDeclarationUserId", "version", "previousVersionId",
+        "sellerId", "sellerName",
         "startingPrice", "minIncrement", "currentBid", "bidCount", "highestBidderId",
         "highestBidderName", "lastBidId", "hasReserve", "reserveMet", "status",
         "featured", "promoted", "startsAt", "endsAt", "createdAt", "updatedAt"
+      ]
+    },
+    "AuctionApprovedSnapshot": {
+      "title": "AuctionApprovedSnapshot",
+      "description": "Instantánea pública e inmutable creada atómicamente en el momento de aprobar una subasta.",
+      "type": "object",
+      "properties": {
+        "auctionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "integer" },
+        "previousVersionId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "make": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "year": { "type": "integer" },
+        "mileageKm": { "type": "integer" },
+        "category": { "type": "string", "enum": ["clasico", "deportivo", "coleccion", "segunda_mano", "todoterreno", "moto"] },
+        "fuel": { "type": "string", "maxLength": 40 },
+        "transmission": { "type": "string", "maxLength": 40 },
+        "powerHp": { "type": "integer" },
+        "exteriorColor": { "type": "string", "maxLength": 40 },
+        "location": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "province": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "description": { "type": "string", "minLength": 20, "maxLength": 4000 },
+        "highlights": { "type": "array" },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "galleryImages": { "type": "array" },
+        "youtubeVideoId": { "type": "string", "maxLength": 11, "pattern": "^$|^[a-zA-Z0-9_\\-]{11}$" },
+        "itvStatus": { "type": "string", "enum": ["en_vigor", "caducada", "sin_itv", "desconocido"] },
+        "mechanicalStatus": { "type": "string", "enum": ["funciona_correctamente", "averiado", "funciona_con_averias", "desconocido"] },
+        "engineStartStatus": { "type": "string", "enum": ["arranca", "no_arranca", "no_comprobado"] },
+        "drivableStatus": { "type": "string", "enum": ["se_desplaza", "no_se_desplaza", "no_comprobado"] },
+        "pickupCondition": { "type": "string", "enum": ["comprador", "entrega_vendedor", "acordar"] },
+        "conditionNotes": { "type": "string", "maxLength": 2000 },
+        "startingPrice": { "type": "number" },
+        "minIncrement": { "type": "number" },
+        "hasReserve": { "type": "boolean" },
+        "sellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sellerDeclarationAccepted": { "type": "boolean" },
+        "sellerDeclarationUserId": { "type": "string", "maxLength": 128 },
+        "approvedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "approvedByName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "approvedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "auctionId", "version", "previousVersionId", "title", "make", "model", "year", "mileageKm",
+        "category", "fuel", "transmission", "powerHp", "exteriorColor", "location", "province",
+        "description", "highlights", "coverImage", "galleryImages", "youtubeVideoId",
+        "itvStatus", "mechanicalStatus", "engineStartStatus", "drivableStatus",
+        "pickupCondition", "conditionNotes", "startingPrice", "minIncrement", "hasReserve",
+        "sellerId", "sellerDeclarationAccepted", "sellerDeclarationUserId",
+        "approvedBy", "approvedByName", "approvedAt"
       ]
     },
     "AuctionPrivateDetails": {
@@ -180,7 +249,7 @@
     },
     "PlatformSettings": {
       "title": "PlatformSettings",
-      "description": "Reglas generales de la plataforma y módulos económicos futuros (desactivados inicialmente).",
+      "description": "Reglas generales de la plataforma y módulos económicos futuros (solo propietario).",
       "type": "object",
       "properties": {
         "platformName": { "type": "string", "minLength": 2, "maxLength": 60 },
@@ -195,6 +264,7 @@
         "featuredListingsEnabled": { "type": "boolean" },
         "promotedListingsEnabled": { "type": "boolean" },
         "proAccountsEnabled": { "type": "boolean" },
+        "lastAuditLogId": { "type": "string", "maxLength": 128, "pattern": "^log_cfg_[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "maxLength": 128 }
       },
@@ -203,7 +273,7 @@
         "antiSnipingWindowSeconds", "antiSnipingExtensionSeconds", "minBidIncrementEur",
         "commissionsEnabled", "buyerCommissionEur", "sellerCommissionEur",
         "featuredListingsEnabled", "promotedListingsEnabled", "proAccountsEnabled",
-        "updatedAt", "updatedBy"
+        "lastAuditLogId", "updatedAt", "updatedBy"
       ]
     },
     "AuditLog": {
@@ -225,7 +295,7 @@
     },
     "AuctionMedia": {
       "title": "AuctionMedia",
-      "description": "Almacenamiento de imagen comprimida en plan gratuito de Firestore (<= 450KB por imagen), vinculada al anuncio para evitar exposición antes de su publicación.",
+      "description": "Almacenamiento de imagen comprimida en plan gratuito de Firestore (<= 450KB por imagen), bloqueado tras enviar el anuncio a revisión.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -249,7 +319,7 @@
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
-      "description": "Registro de administradores gestionado únicamente por administradores."
+      "description": "Registro de administradores delegados gestionado únicamente por el propietario."
     },
     "/auctions/{auctionId}": {
       "schema": { "$ref": "#/entities/Auction" },
@@ -258,6 +328,10 @@
     "/auctions/{auctionId}/private/{docId}": {
       "schema": { "$ref": "#/entities/AuctionPrivateDetails" },
       "description": "Información privada de cada vehículo (precio de reserva, bastidor, contacto)."
+    },
+    "/auctions/{auctionId}/snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/AuctionApprovedSnapshot" },
+      "description": "Instantánea pública e inmutable de los datos, estado mecánico, ITV, fotografías y vídeo aprobados."
     },
     "/auctions/{auctionId}/bids/{bidId}": {
       "schema": { "$ref": "#/entities/Bid" },
@@ -285,7 +359,7 @@
     },
     "/auctionMedia/{mediaId}": {
       "schema": { "$ref": "#/entities/AuctionMedia" },
-      "description": "Fotografías subidas por usuarios (adaptador compatible con migración a Firebase Storage)."
+      "description": "Fotografías comprimidas en Firestore gratuito (inmutables tras envío a revisión)."
     }
   }
 }

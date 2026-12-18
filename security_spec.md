@@ -1,53 +1,42 @@
-# AutoSubastas — Especificación de Seguridad de Reglas Firestore (Revisión Auditoría Externa)
+# AutoSubastas — Especificación de Seguridad de Reglas Firestore
 
 ## 1. Invariantes de Datos y Seguridad
 
-1. **Aislamiento de roles y jerarquía de administración**:
-   - Un usuario jamás puede asignarse el rol `admin`, modificar su campo `role`, crear su propio registro en `/admins/{uid}`, ni levantar su propia suspensión (`status: 'suspended'`).
-   - El administrador propietario único está identificado por el correo verificado `stuntmanparts@gmail.com` (`request.auth.token.email == 'stuntmanparts@gmail.com'` y `email_verified == true`).
-   - **Únicamente el administrador propietario** puede conceder o revocar permisos en `/admins/{userId}`. Los administradores delegados pueden moderar subastas y suspender/reactivar cuentas estándar, pero no pueden conceder/revocar administradores ni suspender al administrador propietario.
-2. **Aislamiento de PII, precios de reserva y cálculo automático de `reserveMet`**:
-   - Los datos personales privados (`email`, `phone`, `province`) viven en `/users/{userId}` y solo pueden ser leídos por el propio titular o un administrador.
-   - El precio de reserva (`reservePrice`), número de bastidor (`vin`) y teléfono del vendedor viven en `/auctions/{auctionId}/private/details`, legibles únicamente por el vendedor propietario o un administrador.
-   - `reserveMet` se calcula automáticamente en la misma transacción atómica que registra la puja y es verificado en servidor por `computeExpectedReserveMet(auctionId, existing().hasReserve, incoming().currentBid)` contra `/auctions/{auctionId}/private/details`. Ningún cliente ni administrador puede falsear `reserveMet`.
-3. **Integridad atómica de pujas y anti-sniping exacto**:
-   - Ninguna puja puede registrarse en `/auctions/{auctionId}/bids/{bidId}` sin actualizar atómicamente en la misma transacción `currentBid`, `bidCount`, `highestBidderId`, `lastBidId`, `reserveMet` y `endsAt` en `/auctions/{auctionId}`.
-   - Toda puja exige usuario verificado y activo (`status == 'active'`), no ser el vendedor, subasta `active`, `request.time < endsAt`, e importe mayor o igual al mínimo permitido.
-   - `isValidBidEndsAt(existingEndsAt, incomingEndsAt)` usa exclusivamente `request.time` y la configuración de `/platformSettings/config` (topes 600 s ventana / 180 s extensión): fuera de la ventana `endsAt` debe mantenerse idéntico; dentro de la ventana debe ampliarse exactamente `extSec` segundos.
-4. **Índices de pujas (`/userBids`) y notificaciones (`/notifications`) verificados**:
-   - `/userBids/{userBidId}` exige coincidencia exacta con la puja real en `/auctions/{auctionId}/bids/{userBidId}` (`bidderId == userId == request.auth.uid`, `auctionId`, `amount`, `createdAt == request.time`) y los metadatos reales de la subasta (`lastBidId`, `slug`, `title`, `coverImage`).
-   - Las notificaciones `outbid` exigen destinatario igual al anterior `highestBidderId` (`userId != request.auth.uid`), nueva puja atómica (`bidCount == prev + 1`, `updatedAt == request.time`) e identificador determinista `outbid_${lastBidId}`.
-5. **Validación exhaustiva de listas en subastas**:
-   - `isValidHighlightsList` y `isValidGalleryImagesList` validan todos los índices (0..11) comprobando tipo `string`, longitud y formato de URL de imagen, además de `coverImage == galleryImages[0]`.
-6. **Inmutabilidad y vinculación de auditoría (`/auditLogs`)**:
-   - Los registros de auditoría son inmutables (`update` y `delete` prohibidos).
-   - Los usuarios normales solo pueden crear registros de acciones permitidas (`user_registered`, `bid_placed`, `auction_submitted`) con ID determinista (`log_reg_${uid}`, `log_bid_${lastBidId}`, `log_sub_${auctionId}`) vinculado atómicamente por `getAfter`/`existsAfter` a la operación real. No pueden fabricar acciones administrativas.
-7. **Bloqueo de estados terminales y cierre verificado**:
-   - Los estados `ended_sold`, `ended_no_sale`, `rejected` y `cancelled` son terminales y no pueden reactivarse.
-   - El cierre de subastas vencidas (`request.time >= existing().endsAt`) valida `reserveMet` contra `private/details` y fuerza `ended_sold` únicamente si `bidCount > 0 && (!hasReserve || reserveMet)`, o `ended_no_sale` en caso contrario.
-8. **Privacidad e inmutabilidad de fotografías (`/auctionMedia`)**:
-   - Las fotografías almacenadas en Firestore son inmutables (`update: false`), requieren `auctionId` obligatorio y solo son legibles públicamente cuando la subasta asociada tiene estado publicado (`active`, `ended_sold`, `ended_no_sale`). En `draft`, `pending_review`, `rejected` o `cancelled` solo son legibles por el propietario o un administrador.
-
-## 2. Escenarios Maliciosos Verificados en `firestore.rules.test.ts` (Deben devolver `PERMISSION_DENIED`)
-
-1. **DD-01**: Auto-elevación a `role: 'admin'` en `/users/{uid}`.
-2. **DD-02**: Auto-creación en `/admins/{uid}` por usuario normal.
-3. **DD-03**: Auto-desbloqueo de cuenta suspendida (`status: 'active'`).
-4. **DD-04**: Suplantación de correo propietario con `email_verified: false`.
-5. **DD-05**: Lectura de PII de otro usuario (`/users/otherUid`).
-6. **DD-06**: Lectura del precio de reserva privado (`/auctions/{id}/private/details`) por visitante o pujador.
-7. **DD-07**: Auto-puja del vendedor en su propia subasta.
-8. **DD-08**: Puja huérfana en `/bids/{bidId}` sin transacción atómica sobre `/auctions/{id}`.
-9. **DD-09**: Puja por debajo del incremento mínimo o tras `endsAt`.
-10. **DD-10**: Inyección de campos no autorizados (`affectedKeys().hasOnly(...)`).
-11. **DD-11**: Envenenamiento de ID o payload que excede límites de tamaño.
-12. **DD-12**: Modificación o borrado de `/bids/{bidId}` o `/auditLogs/{logId}`.
-13. **AUD-01 (Reserva)**: Falsear `reserveMet: true` con puja inferior a la reserva, falsear `reserveMet: false` al superarla, o intentar que un administrador altere `reserveMet` manualmente.
-14. **AUD-02 (Anti-sniping)**: Ampliar `endsAt` fuera de la ventana anti-sniping o aplicar una extensión distinta a la configurada dentro de la ventana.
-15. **AUD-03 (Índices `/userBids`)**: Fabricar entradas con importe, subasta o usuario distintos a la puja original.
-16. **AUD-04 (Notificaciones `outbid`)**: Enviar notificaciones `outbid` a un usuario que no era el anterior `highestBidderId`, o enviar múltiples notificaciones con IDs arbitrarios.
-17. **AUD-05 (Validación exhaustiva de arrays)**: Inyectar objetos, nulos o URLs inválidas en elementos posteriores al índice 0 de `highlights` o `galleryImages`, o superar 12 elementos.
-18. **AUD-06 (Jerarquía de admins)**: Que un administrador delegado intente conceder/revocar otro administrador o suspender al administrador propietario.
-19. **AUD-07 (Auditoría vinculada)**: Que un usuario normal fabrique registros de acciones administrativas o de eventos que no ocurrieron en la transacción.
-20. **AUD-08 (Estados terminales y cierre)**: Reactivar una subasta `ended_sold`, `ended_no_sale`, `rejected` o `cancelled`, o adjudicar `ended_sold` cuando la reserva no se alcanzó.
-21. **AUD-09 (Privacidad de fotografías)**: Leer `/auctionMedia/{mediaId}` de una subasta `pending_review`, `rejected` o borrador sin ser propietario ni admin, modificar una fotografía ya creada, o borrar fotografías de una subasta ya activa.
+1. **Jerarquía de administradores con comprobación de cuenta activa**:
+   - `isOwnerAdmin()`: únicamente el propietario identificado por `request.auth.token.email == 'stuntmanparts@gmail.com'` con `email_verified == true`.
+   - `isAdmin()`: `isOwnerAdmin()` o administrador delegado que cumpla simultáneamente `email_verified == true`, `exists(/admins/{uid})`, `exists(/users/{uid})` y `get(/users/{uid}).data.status == 'active'`.
+   - Si el propietario suspende a un administrador delegado (`status: 'suspended'`), este pierde inmediatamente todos sus privilegios administrativos y no puede auto-reactivarse.
+   - Los administradores delegados solo pueden gestionar cuentas de usuarios estándar (no al propietario ni a otros administradores delegados) y jamás pueden conceder o revocar registros en `/admins/{userId}`.
+2. **Configuración global exclusiva del propietario (`/platformSettings/config`)**:
+   - `create` y `update` en `/platformSettings/config` requieren estrictamente `isOwnerAdmin()` y un registro atómico obligatorio en `/auditLogs/{lastAuditLogId}`. Los administradores delegados reciben `PERMISSION_DENIED` sobre cualquier parámetro global.
+3. **Inmutabilidad completa del ciclo de vida de los anuncios**:
+   - `draft` (borrador): únicamente visible para el vendedor y administración; el vendedor puede editar datos del vehículo, estado mecánico, ITV, condiciones de recogida, vídeo de YouTube, fotografías y reserva privada.
+   - `pending_review` (pendiente de revisión): el anuncio, sus detalles privados (`/private/details`) y sus medios (`/auctionMedia`) quedan completamente congelados. Para pasar a revisión se exige obligatoriamente `sellerDeclarationAccepted == true`, `sellerDeclarationUserId == sellerId`, `sellerDeclarationAt == request.time` y auditoría `log_sub_${auctionId}`.
+   - `active` (aprobado y activo): totalmente inmutable respecto a los datos del vehículo, estado, ITV, recogida, reserva, fotografías y vídeo — incluso para administradores. Solo se permiten operaciones propias de la subasta (pujas atómicas, anti-sniping, cierre por vencimiento, cancelación justificada y marca destacado/promocionado).
+   - **Instantánea de aprobación inmutable (`/auctions/{auctionId}/snapshots/approved`)**: creada atómicamente durante la aprobación (`pending_review -> active`) o publicación directa, verificada campo a campo contra el documento del anuncio mediante `snapshotMatchesAuction()`. Las operaciones `update` y `delete` están siempre prohibidas (`false`).
+   - `rejected` (rechazado): estado terminal inmutable que conserva el historial. El vendedor puede presentar una nueva versión (`version == prev.version + 1`, `previousVersionId == rejectedId`) verificada por `isValidVersionLink()`.
+4. **Estado estructurado del vehículo y vídeo de YouTube**:
+   - Campos enumerados obligatorios validados en servidor: `itvStatus`, `mechanicalStatus`, `engineStartStatus`, `drivableStatus`, `pickupCondition`, `conditionNotes` (<= 2000 caracteres) y declaración de veracidad.
+   - `youtubeVideoId`: opcional, validado mediante `^[a-zA-Z0-9_-]{11}$` (o cadena vacía). Se rechazan etiquetas HTML, `<iframe>`, scripts y dominios ajenos a YouTube. No se almacenan archivos de vídeo en Firestore.
+5. **Auditoría obligatoria y vinculación bidireccional (`/auditLogs`)**:
+   - Las operaciones críticas exigen en la misma transacción o batch su registro en `/auditLogs` mediante `hasMatchingAfterAuditLog(...)`, y `/auditLogs` comprueba a su vez el cambio real comparando estado anterior (`get`/`exists`) y posterior (`getAfter`/`existsAfter`):
+     - Registro de usuario: `log_reg_${uid}`
+     - Publicación de subasta (directa o `draft -> pending_review`/`active`): `log_sub_${auctionId}`
+     - Puja atómica: `log_bid_${lastBidId}`
+     - Aprobación (`pending_review -> active`): `log_approve_${auctionId}`
+     - Rechazo (`pending_review -> rejected`): `log_reject_${auctionId}`
+     - Cancelación (`active -> cancelled`): `log_cancel_${auctionId}`
+     - Suspensión / reactivación / actualización de usuario: `log_usr_*` vinculado a `lastAdminAuditLogId`
+     - Configuración global: `log_cfg_*` vinculado a `lastAuditLogId`
+     - Concesión de admin: `log_adm_grant_*` vinculado a `auditLogId` en `/admins/{uid}`
+     - Revocación de admin: `rev_${existing.auditLogId}` verificando `exists(/admins/{uid}) && !existsAfter(/admins/{uid})`
+6. **Reserva automática (`reserveMet`) y anti-sniping exacto**:
+   - `computeExpectedReserveMet` verifica `reserveMet` contra `/auctions/{id}/private/details` dentro de la transacción atómica de puja y en el cierre.
+   - `isValidBidEndsAt` valida la extensión anti-sniping exacta basada exclusivamente en `request.time` y los límites unificados (`<= 600 s` ventana, `<= 180 s` extensión).
+7. **Protección de fotografías y correspondencia MIME (`/auctionMedia`)**:
+   - Creación y borrado permitidos únicamente mientras la subasta no existe todavía o permanece en estado `draft` perteneciente al vendedor.
+   - Bloqueados en `pending_review`, `active`, `ended_sold`, `ended_no_sale`, `rejected` y `cancelled`.
+   - `isMatchingDataUrlMime()` garantiza correspondencia exacta entre `data:image/(jpeg|png|webp);base64,...` y `mimeType`.
+   - Documentos inmutables (`update: false`) y lectura pública únicamente para subastas publicadas (`active`, `ended_sold`, `ended_no_sale`).
+8. **Cierre de subastas bajo demanda (Spark) y estados terminales**:
+   - Validación absoluta por `request.time >= existing().endsAt`, bloqueo de adjudicación sin pujas o sin reserva alcanzada, bloqueo total de reactivación de estados terminales y seguridad frente a cierres concurrentes.

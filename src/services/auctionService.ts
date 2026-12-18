@@ -34,16 +34,23 @@ import {
   type AccountType,
   type AdminRecord,
   type Auction,
+  type AuctionApprovedSnapshot,
   type AuctionPrivateDetails,
   type AuditLog,
   type Bid,
+  type DrivableStatus,
+  type EngineStartStatus,
+  type ItvStatus,
+  type MechanicalStatus,
   type NotificationItem,
+  type PickupCondition,
   type PlatformSettings,
   type UserAccount,
   type UserBidIndex,
   type VehicleCategory,
   type WatchlistItem,
 } from '../types/models';
+import { isValidYouTubeVideoId } from '../lib/youtube';
 
 // ==================== AUTENTICACIÓN, ROLES Y USUARIOS ====================
 
@@ -61,14 +68,22 @@ export function isOwnerAdminUser(firebaseUser: User | null): boolean {
   );
 }
 
-export async function checkIsAdmin(firebaseUser: User | null): Promise<boolean> {
+export async function checkIsAdmin(
+  firebaseUser: User | null,
+  knownAccount?: UserAccount | null
+): Promise<boolean> {
   if (!firebaseUser || !firebaseUser.emailVerified) return false;
   if (isOwnerAdminUser(firebaseUser)) {
     return true;
   }
   try {
-    const snap = await getDoc(doc(db, 'admins', firebaseUser.uid));
-    return snap.exists();
+    const [adminSnap, userSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', firebaseUser.uid)),
+      knownAccount ? Promise.resolve(null) : getDoc(doc(db, 'users', firebaseUser.uid)),
+    ]);
+    if (!adminSnap.exists()) return false;
+    const account = knownAccount ?? (userSnap?.exists() ? (userSnap.data() as UserAccount) : null);
+    return Boolean(account && account.status === 'active');
   } catch {
     return false;
   }
@@ -591,10 +606,11 @@ export async function finalizeExpiredAuction(
   }
 }
 
-// ==================== PUBLICACIÓN DE VEHÍCULOS ====================
+// ==================== PUBLICACIÓN, BORRADORES Y VERSIONADO ====================
 
 export interface SubmitVehicleInput {
   auctionId?: string;
+  isExistingDraft?: boolean;
   title: string;
   make: string;
   model: string;
@@ -610,6 +626,16 @@ export interface SubmitVehicleInput {
   description: string;
   highlights: string[];
   galleryImages: string[];
+  youtubeVideoId?: string;
+  itvStatus: ItvStatus;
+  mechanicalStatus: MechanicalStatus;
+  engineStartStatus: EngineStartStatus;
+  drivableStatus: DrivableStatus;
+  pickupCondition: PickupCondition;
+  conditionNotes: string;
+  sellerDeclarationAccepted?: boolean;
+  version?: number;
+  previousVersionId?: string;
   startingPrice: number;
   minIncrement: number;
   durationDays: number;
@@ -619,6 +645,331 @@ export interface SubmitVehicleInput {
   registrationPlate: string;
   sellerPhone: string;
   publishImmediatelyAsAdmin?: boolean;
+}
+
+function buildSnapshotPayloadFromAuction(
+  auction: Pick<
+    Auction,
+    | 'id'
+    | 'version'
+    | 'previousVersionId'
+    | 'title'
+    | 'make'
+    | 'model'
+    | 'year'
+    | 'mileageKm'
+    | 'category'
+    | 'fuel'
+    | 'transmission'
+    | 'powerHp'
+    | 'exteriorColor'
+    | 'location'
+    | 'province'
+    | 'description'
+    | 'highlights'
+    | 'coverImage'
+    | 'galleryImages'
+    | 'youtubeVideoId'
+    | 'itvStatus'
+    | 'mechanicalStatus'
+    | 'engineStartStatus'
+    | 'drivableStatus'
+    | 'pickupCondition'
+    | 'conditionNotes'
+    | 'startingPrice'
+    | 'minIncrement'
+    | 'hasReserve'
+    | 'sellerId'
+    | 'sellerDeclarationAccepted'
+    | 'sellerDeclarationUserId'
+  >,
+  approvedBy: string,
+  approvedByName: string
+) {
+  return {
+    auctionId: auction.id,
+    version: auction.version || 1,
+    previousVersionId: auction.previousVersionId || '',
+    title: auction.title,
+    make: auction.make,
+    model: auction.model,
+    year: auction.year,
+    mileageKm: auction.mileageKm,
+    category: auction.category,
+    fuel: auction.fuel,
+    transmission: auction.transmission,
+    powerHp: auction.powerHp,
+    exteriorColor: auction.exteriorColor,
+    location: auction.location,
+    province: auction.province,
+    description: auction.description,
+    highlights: auction.highlights,
+    coverImage: auction.coverImage,
+    galleryImages: auction.galleryImages,
+    youtubeVideoId: auction.youtubeVideoId || '',
+    itvStatus: auction.itvStatus || 'desconocido',
+    mechanicalStatus: auction.mechanicalStatus || 'desconocido',
+    engineStartStatus: auction.engineStartStatus || 'no_comprobado',
+    drivableStatus: auction.drivableStatus || 'no_comprobado',
+    pickupCondition: auction.pickupCondition || 'comprador',
+    conditionNotes: auction.conditionNotes || '',
+    startingPrice: auction.startingPrice,
+    minIncrement: auction.minIncrement,
+    hasReserve: auction.hasReserve,
+    sellerId: auction.sellerId,
+    sellerDeclarationAccepted: Boolean(auction.sellerDeclarationAccepted),
+    sellerDeclarationUserId: auction.sellerDeclarationUserId || '',
+    approvedBy,
+    approvedByName: approvedByName.trim().slice(0, 80) || 'Administración',
+    approvedAt: serverTimestamp(),
+  };
+}
+
+function normalizeVehicleFields(input: SubmitVehicleInput) {
+  const cleanHighlights = input.highlights
+    .map((h) => h.trim().slice(0, VALIDATION_LIMITS.HIGHLIGHT_MAX_LEN))
+    .filter(Boolean)
+    .slice(0, VALIDATION_LIMITS.HIGHLIGHTS_MAX_COUNT);
+
+  const cleanGallery = input.galleryImages
+    .map((img) => img.trim().slice(0, 1000))
+    .filter(Boolean)
+    .slice(0, VALIDATION_LIMITS.GALLERY_MAX_COUNT);
+
+  const cleanYoutubeId = (input.youtubeVideoId || '').trim();
+  if (cleanYoutubeId && !isValidYouTubeVideoId(cleanYoutubeId)) {
+    throw new Error('El identificador del vídeo de YouTube no es válido.');
+  }
+
+  const durationDays = Math.min(30, Math.max(1, Math.round(input.durationDays || 7)));
+  const startsAt = Timestamp.fromDate(new Date());
+  const endsAt = Timestamp.fromDate(new Date(Date.now() + durationDays * 24 * 3600 * 1000));
+  const hasValidReserve = Boolean(input.hasReserve && input.reservePrice > 0);
+  const finalReservePrice = hasValidReserve ? Math.max(1, Math.round(input.reservePrice)) : 0;
+
+  return {
+    title: (input.title.trim() || `${input.year} ${input.make} ${input.model}`).slice(
+      0,
+      VALIDATION_LIMITS.TITLE_MAX
+    ),
+    make: input.make.trim().slice(0, VALIDATION_LIMITS.MAKE_MAX),
+    model: input.model.trim().slice(0, VALIDATION_LIMITS.MODEL_MAX),
+    year: Math.round(input.year),
+    mileageKm: Math.max(0, Math.round(input.mileageKm)),
+    category: input.category,
+    fuel: input.fuel.trim().slice(0, 40),
+    transmission: input.transmission.trim().slice(0, 40),
+    powerHp: Math.max(1, Math.round(input.powerHp)),
+    exteriorColor: (input.exteriorColor.trim() || 'No especificado').slice(0, 40),
+    location: input.location.trim().slice(0, 80),
+    province: input.province.trim().slice(0, 60),
+    description: input.description.trim().slice(0, VALIDATION_LIMITS.DESCRIPTION_MAX),
+    highlights: cleanHighlights,
+    galleryImages: cleanGallery,
+    youtubeVideoId: cleanYoutubeId,
+    itvStatus: input.itvStatus,
+    mechanicalStatus: input.mechanicalStatus,
+    engineStartStatus: input.engineStartStatus,
+    drivableStatus: input.drivableStatus,
+    pickupCondition: input.pickupCondition,
+    conditionNotes: (input.conditionNotes || '').trim().slice(0, VALIDATION_LIMITS.CONDITION_NOTES_MAX),
+    version: Math.max(1, Math.round(input.version || 1)),
+    previousVersionId: (input.previousVersionId || '').trim(),
+    startingPrice: Math.round(input.startingPrice),
+    minIncrement: Math.round(input.minIncrement),
+    hasReserve: hasValidReserve,
+    reservePrice: finalReservePrice,
+    startsAt,
+    endsAt,
+  };
+}
+
+/**
+ * Guarda o actualiza un anuncio en estado borrador ('draft').
+ * Solo en estado borrador el vendedor podrá modificar todos los campos, fotos y vídeo.
+ */
+export async function saveDraftAuction(
+  input: SubmitVehicleInput,
+  user: User,
+  userAccount: UserAccount
+): Promise<{ auctionId: string; slug: string }> {
+  if (userAccount.status !== 'active') {
+    throw new Error('Tu cuenta está suspendida y no puede crear borradores.');
+  }
+
+  const normalized = normalizeVehicleFields(input);
+  if (normalized.galleryImages.length === 0) {
+    throw new Error('Sube al menos una fotografía antes de guardar el borrador en Firestore.');
+  }
+  if (normalized.description.length < VALIDATION_LIMITS.DESCRIPTION_MIN) {
+    throw new Error('La descripción debe tener al menos 20 caracteres para guardar el borrador.');
+  }
+
+  const auctionId =
+    input.auctionId && VALIDATION_LIMITS.ID_PATTERN.test(input.auctionId)
+      ? input.auctionId
+      : generateSafeId('lot');
+  const auctionRef = doc(db, 'auctions', auctionId);
+  const privateRef = doc(db, 'auctions', auctionId, 'private', 'details');
+  const existingSnap = input.isExistingDraft ? await getDoc(auctionRef) : null;
+  const isUpdate = Boolean(existingSnap && existingSnap.exists());
+
+  if (isUpdate && (existingSnap!.data() as Auction).status !== 'draft') {
+    throw new Error('Este anuncio ya fue enviado a revisión y se encuentra congelado.');
+  }
+
+  const slug = isUpdate
+    ? (existingSnap!.data() as Auction).slug
+    : generateSlug(normalized.make, normalized.model, normalized.year, auctionId.slice(-5));
+
+  const batch = writeBatch(db);
+
+  if (isUpdate) {
+    batch.update(auctionRef, {
+      title: normalized.title,
+      make: normalized.make,
+      model: normalized.model,
+      year: normalized.year,
+      mileageKm: normalized.mileageKm,
+      category: normalized.category,
+      fuel: normalized.fuel,
+      transmission: normalized.transmission,
+      powerHp: normalized.powerHp,
+      exteriorColor: normalized.exteriorColor,
+      location: normalized.location,
+      province: normalized.province,
+      description: normalized.description,
+      highlights: normalized.highlights,
+      coverImage: normalized.galleryImages[0],
+      galleryImages: normalized.galleryImages,
+      youtubeVideoId: normalized.youtubeVideoId,
+      itvStatus: normalized.itvStatus,
+      mechanicalStatus: normalized.mechanicalStatus,
+      engineStartStatus: normalized.engineStartStatus,
+      drivableStatus: normalized.drivableStatus,
+      pickupCondition: normalized.pickupCondition,
+      conditionNotes: normalized.conditionNotes,
+      startingPrice: normalized.startingPrice,
+      minIncrement: normalized.minIncrement,
+      hasReserve: normalized.hasReserve,
+      startsAt: normalized.startsAt,
+      endsAt: normalized.endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(privateRef, {
+      reservePrice: normalized.reservePrice,
+      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
+      registrationPlate: input.registrationPlate
+        .trim()
+        .toUpperCase()
+        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
+      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(auctionRef, {
+      id: auctionId,
+      slug,
+      title: normalized.title,
+      make: normalized.make,
+      model: normalized.model,
+      year: normalized.year,
+      mileageKm: normalized.mileageKm,
+      category: normalized.category,
+      fuel: normalized.fuel,
+      transmission: normalized.transmission,
+      powerHp: normalized.powerHp,
+      exteriorColor: normalized.exteriorColor,
+      location: normalized.location,
+      province: normalized.province,
+      description: normalized.description,
+      highlights: normalized.highlights,
+      coverImage: normalized.galleryImages[0],
+      galleryImages: normalized.galleryImages,
+      youtubeVideoId: normalized.youtubeVideoId,
+      itvStatus: normalized.itvStatus,
+      mechanicalStatus: normalized.mechanicalStatus,
+      engineStartStatus: normalized.engineStartStatus,
+      drivableStatus: normalized.drivableStatus,
+      pickupCondition: normalized.pickupCondition,
+      conditionNotes: normalized.conditionNotes,
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+      version: normalized.version,
+      previousVersionId: normalized.previousVersionId,
+      sellerId: user.uid,
+      sellerName: formatPublicBidderName(userAccount.displayName),
+      startingPrice: normalized.startingPrice,
+      minIncrement: normalized.minIncrement,
+      currentBid: 0,
+      bidCount: 0,
+      highestBidderId: '',
+      highestBidderName: '',
+      lastBidId: '',
+      hasReserve: normalized.hasReserve,
+      reserveMet: false,
+      status: 'draft',
+      featured: false,
+      promoted: false,
+      startsAt: normalized.startsAt,
+      endsAt: normalized.endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(privateRef, {
+      auctionId,
+      sellerId: user.uid,
+      reservePrice: normalized.reservePrice,
+      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
+      registrationPlate: input.registrationPlate
+        .trim()
+        .toUpperCase()
+        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
+      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
+      sellerEmail: userAccount.email,
+      moderationNotes: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+    return { auctionId, slug };
+  } catch (error) {
+    handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, `auctions/${auctionId}`);
+  }
+}
+
+export async function getAuctionForEditing(
+  auctionId: string
+): Promise<{ auction: Auction; privateDetails: AuctionPrivateDetails | null } | null> {
+  if (!VALIDATION_LIMITS.ID_PATTERN.test(auctionId)) return null;
+  try {
+    const [auctionSnap, privSnap] = await Promise.all([
+      getDoc(doc(db, 'auctions', auctionId)),
+      getDoc(doc(db, 'auctions', auctionId, 'private', 'details')).catch(() => null),
+    ]);
+    if (!auctionSnap.exists()) return null;
+    return {
+      auction: auctionSnap.data() as Auction,
+      privateDetails: privSnap?.exists() ? (privSnap.data() as AuctionPrivateDetails) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getAuctionApprovedSnapshot(
+  auctionId: string
+): Promise<AuctionApprovedSnapshot | null> {
+  if (!VALIDATION_LIMITS.ID_PATTERN.test(auctionId)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'auctions', auctionId, 'snapshots', 'approved'));
+    return snap.exists() ? (snap.data() as AuctionApprovedSnapshot) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function submitVehicleAuction(
@@ -631,96 +982,211 @@ export async function submitVehicleAuction(
   if (userAccount.status !== 'active') {
     throw new Error('Tu cuenta está suspendida y no puede publicar vehículos.');
   }
+  if (!input.sellerDeclarationAccepted) {
+    throw new Error(
+      'Debes aceptar obligatoriamente la declaración de veracidad del vendedor antes de enviar el anuncio a revisión.'
+    );
+  }
+
+  const normalized = normalizeVehicleFields(input);
+  if (normalized.galleryImages.length === 0) {
+    throw new Error('Debes incluir al menos una fotografía del vehículo.');
+  }
 
   const auctionId =
     input.auctionId && VALIDATION_LIMITS.ID_PATTERN.test(input.auctionId)
       ? input.auctionId
       : generateSafeId('lot');
-  const slug = generateSlug(input.make, input.model, input.year, auctionId.slice(-5));
-  const cleanHighlights = input.highlights
-    .map((h) => h.trim().slice(0, VALIDATION_LIMITS.HIGHLIGHT_MAX_LEN))
-    .filter(Boolean)
-    .slice(0, VALIDATION_LIMITS.HIGHLIGHTS_MAX_COUNT);
+  const auctionRef = doc(db, 'auctions', auctionId);
+  const privateRef = doc(db, 'auctions', auctionId, 'private', 'details');
 
-  const cleanGallery = input.galleryImages
-    .map((img) => img.trim().slice(0, 1000))
-    .filter(Boolean)
-    .slice(0, VALIDATION_LIMITS.GALLERY_MAX_COUNT);
+  const existingSnap = input.isExistingDraft ? await getDoc(auctionRef) : null;
+  const submittingFromDraft = Boolean(existingSnap && existingSnap.exists());
 
-  if (cleanGallery.length === 0) {
-    throw new Error('Debes incluir al menos una fotografía del vehículo.');
+  if (submittingFromDraft && (existingSnap!.data() as Auction).status !== 'draft') {
+    throw new Error('Este anuncio ya fue enviado anteriormente y permanece bloqueado.');
   }
 
-  const durationDays = Math.min(30, Math.max(1, Math.round(input.durationDays)));
-  const startsAt = Timestamp.fromDate(new Date());
-  const endsAt = Timestamp.fromDate(new Date(Date.now() + durationDays * 24 * 3600 * 1000));
+  const slug = submittingFromDraft
+    ? (existingSnap!.data() as Auction).slug
+    : generateSlug(normalized.make, normalized.model, normalized.year, auctionId.slice(-5));
+
   const requireApproval = settings ? settings.requireAdminApproval : true;
   const initialStatus: 'pending_review' | 'active' =
     (isAdmin && input.publishImmediatelyAsAdmin) || (!isAdmin && !requireApproval)
       ? 'active'
       : 'pending_review';
 
-  const hasValidReserve = Boolean(input.hasReserve && input.reservePrice > 0);
-  const finalReservePrice = hasValidReserve ? Math.max(1, Math.round(input.reservePrice)) : 0;
-
   const batch = writeBatch(db);
-  const auctionRef = doc(db, 'auctions', auctionId);
-  const privateRef = doc(db, 'auctions', auctionId, 'private', 'details');
 
-  batch.set(auctionRef, {
-    id: auctionId,
-    slug,
-    title: input.title.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX),
-    make: input.make.trim().slice(0, VALIDATION_LIMITS.MAKE_MAX),
-    model: input.model.trim().slice(0, VALIDATION_LIMITS.MODEL_MAX),
-    year: Math.round(input.year),
-    mileageKm: Math.max(0, Math.round(input.mileageKm)),
-    category: input.category,
-    fuel: input.fuel.trim().slice(0, 40),
-    transmission: input.transmission.trim().slice(0, 40),
-    powerHp: Math.max(1, Math.round(input.powerHp)),
-    exteriorColor: input.exteriorColor.trim().slice(0, 40),
-    location: input.location.trim().slice(0, 80),
-    province: input.province.trim().slice(0, 60),
-    description: input.description.trim().slice(0, VALIDATION_LIMITS.DESCRIPTION_MAX),
-    highlights: cleanHighlights,
-    coverImage: cleanGallery[0],
-    galleryImages: cleanGallery,
-    sellerId: user.uid,
-    sellerName: formatPublicBidderName(userAccount.displayName),
-    startingPrice: Math.round(input.startingPrice),
-    minIncrement: Math.round(input.minIncrement),
-    currentBid: 0,
-    bidCount: 0,
-    highestBidderId: '',
-    highestBidderName: '',
-    lastBidId: '',
-    hasReserve: hasValidReserve,
-    reserveMet: false,
-    status: initialStatus,
-    featured: false,
-    promoted: false,
-    startsAt,
-    endsAt,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  if (submittingFromDraft) {
+    batch.update(auctionRef, {
+      title: normalized.title,
+      make: normalized.make,
+      model: normalized.model,
+      year: normalized.year,
+      mileageKm: normalized.mileageKm,
+      category: normalized.category,
+      fuel: normalized.fuel,
+      transmission: normalized.transmission,
+      powerHp: normalized.powerHp,
+      exteriorColor: normalized.exteriorColor,
+      location: normalized.location,
+      province: normalized.province,
+      description: normalized.description,
+      highlights: normalized.highlights,
+      coverImage: normalized.galleryImages[0],
+      galleryImages: normalized.galleryImages,
+      youtubeVideoId: normalized.youtubeVideoId,
+      itvStatus: normalized.itvStatus,
+      mechanicalStatus: normalized.mechanicalStatus,
+      engineStartStatus: normalized.engineStartStatus,
+      drivableStatus: normalized.drivableStatus,
+      pickupCondition: normalized.pickupCondition,
+      conditionNotes: normalized.conditionNotes,
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: user.uid,
+      sellerDeclarationAt: serverTimestamp(),
+      startingPrice: normalized.startingPrice,
+      minIncrement: normalized.minIncrement,
+      hasReserve: normalized.hasReserve,
+      status: initialStatus,
+      startsAt: normalized.startsAt,
+      endsAt: normalized.endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(privateRef, {
+      reservePrice: normalized.reservePrice,
+      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
+      registrationPlate: input.registrationPlate
+        .trim()
+        .toUpperCase()
+        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
+      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(auctionRef, {
+      id: auctionId,
+      slug,
+      title: normalized.title,
+      make: normalized.make,
+      model: normalized.model,
+      year: normalized.year,
+      mileageKm: normalized.mileageKm,
+      category: normalized.category,
+      fuel: normalized.fuel,
+      transmission: normalized.transmission,
+      powerHp: normalized.powerHp,
+      exteriorColor: normalized.exteriorColor,
+      location: normalized.location,
+      province: normalized.province,
+      description: normalized.description,
+      highlights: normalized.highlights,
+      coverImage: normalized.galleryImages[0],
+      galleryImages: normalized.galleryImages,
+      youtubeVideoId: normalized.youtubeVideoId,
+      itvStatus: normalized.itvStatus,
+      mechanicalStatus: normalized.mechanicalStatus,
+      engineStartStatus: normalized.engineStartStatus,
+      drivableStatus: normalized.drivableStatus,
+      pickupCondition: normalized.pickupCondition,
+      conditionNotes: normalized.conditionNotes,
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: user.uid,
+      sellerDeclarationAt: serverTimestamp(),
+      version: normalized.version,
+      previousVersionId: normalized.previousVersionId,
+      sellerId: user.uid,
+      sellerName: formatPublicBidderName(userAccount.displayName),
+      startingPrice: normalized.startingPrice,
+      minIncrement: normalized.minIncrement,
+      currentBid: 0,
+      bidCount: 0,
+      highestBidderId: '',
+      highestBidderName: '',
+      lastBidId: '',
+      hasReserve: normalized.hasReserve,
+      reserveMet: false,
+      status: initialStatus,
+      featured: false,
+      promoted: false,
+      startsAt: normalized.startsAt,
+      endsAt: normalized.endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
-  // Precio de reserva y datos de contacto aislados en subcolección privada
-  batch.set(privateRef, {
-    auctionId,
-    sellerId: user.uid,
-    reservePrice: finalReservePrice,
-    vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
-    registrationPlate: input.registrationPlate.trim().toUpperCase().slice(0, VALIDATION_LIMITS.PLATE_MAX),
-    sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
-    sellerEmail: userAccount.email,
-    moderationNotes: '',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+    batch.set(privateRef, {
+      auctionId,
+      sellerId: user.uid,
+      reservePrice: normalized.reservePrice,
+      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
+      registrationPlate: input.registrationPlate
+        .trim()
+        .toUpperCase()
+        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
+      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
+      sellerEmail: userAccount.email,
+      moderationNotes: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
 
-  // ID determinista vinculado 1-a-1 a la publicación en firestore.rules
+  // Si se publica directamente en estado 'active', generamos atómicamente la instantánea inmutable
+  if (initialStatus === 'active') {
+    const versionVal = submittingFromDraft
+      ? (existingSnap!.data() as Auction).version || 1
+      : normalized.version;
+    const prevVersionVal = submittingFromDraft
+      ? (existingSnap!.data() as Auction).previousVersionId || ''
+      : normalized.previousVersionId;
+
+    batch.set(
+      doc(db, 'auctions', auctionId, 'snapshots', 'approved'),
+      buildSnapshotPayloadFromAuction(
+        {
+          id: auctionId,
+          version: versionVal,
+          previousVersionId: prevVersionVal,
+          title: normalized.title,
+          make: normalized.make,
+          model: normalized.model,
+          year: normalized.year,
+          mileageKm: normalized.mileageKm,
+          category: normalized.category,
+          fuel: normalized.fuel,
+          transmission: normalized.transmission,
+          powerHp: normalized.powerHp,
+          exteriorColor: normalized.exteriorColor,
+          location: normalized.location,
+          province: normalized.province,
+          description: normalized.description,
+          highlights: normalized.highlights,
+          coverImage: normalized.galleryImages[0],
+          galleryImages: normalized.galleryImages,
+          youtubeVideoId: normalized.youtubeVideoId,
+          itvStatus: normalized.itvStatus,
+          mechanicalStatus: normalized.mechanicalStatus,
+          engineStartStatus: normalized.engineStartStatus,
+          drivableStatus: normalized.drivableStatus,
+          pickupCondition: normalized.pickupCondition,
+          conditionNotes: normalized.conditionNotes,
+          startingPrice: normalized.startingPrice,
+          minIncrement: normalized.minIncrement,
+          hasReserve: normalized.hasReserve,
+          sellerId: user.uid,
+          sellerDeclarationAccepted: true,
+          sellerDeclarationUserId: user.uid,
+        },
+        user.uid,
+        userAccount.displayName
+      )
+    );
+  }
+
+  // ID determinista vinculado 1-a-1 al envío a revisión en firestore.rules
   const logId = `log_sub_${auctionId}`;
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
@@ -730,7 +1196,9 @@ export async function submitVehicleAuction(
     action: 'auction_submitted',
     targetType: 'auction',
     targetId: auctionId,
-    summary: `Vehículo enviado: "${input.title.trim()}" (${initialStatus === 'active' ? 'publicación directa' : 'en revisión'}).`,
+    summary: `Vehículo enviado (v${normalized.version}): "${normalized.title}" (${
+      initialStatus === 'active' ? 'publicación directa' : 'en revisión y congelado'
+    }).`.slice(0, 400),
     createdAt: serverTimestamp(),
   });
 
@@ -892,6 +1360,11 @@ export async function moderateAuction(params: {
       endsAt: Timestamp.fromDate(ends),
       updatedAt: serverTimestamp(),
     });
+    // Instantánea pública e inmutable de toda la ficha revisada y aprobada
+    batch.set(
+      doc(db, 'auctions', auction.id, 'snapshots', 'approved'),
+      buildSnapshotPayloadFromAuction(auction, adminUser.uid, adminName)
+    );
   } else if (action === 'reject') {
     const cleanReason =
       reason.trim().slice(0, VALIDATION_LIMITS.CANCEL_REASON_MAX) ||
@@ -945,7 +1418,7 @@ export async function moderateAuction(params: {
     });
   }
 
-  const logId = generateSafeId('log');
+  const logId = `log_${action}_${auction.id}`;
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
     actorId: adminUser.uid,
@@ -991,21 +1464,36 @@ export async function updateUserByAdmin(params: {
   adminName: string;
 }): Promise<void> {
   const { targetUser, status, accountType, suspendedReason = '', adminUser, adminName } = params;
+  const cleanReason = status === 'suspended' ? suspendedReason.trim().slice(0, 300) : '';
+  const statusChanged = status !== targetUser.status;
+  const accountTypeChanged = accountType !== targetUser.accountType;
+  const reasonChanged = cleanReason !== (targetUser.suspendedReason || '');
+  if (!statusChanged && !accountTypeChanged && !reasonChanged) {
+    return;
+  }
+
+  const logId = generateSafeId('log_usr');
+  const action = statusChanged
+    ? status === 'suspended'
+      ? 'user_suspended'
+      : 'user_reactivated'
+    : 'user_updated';
+
   const batch = writeBatch(db);
   batch.update(doc(db, 'users', targetUser.uid), {
     status,
     accountType,
-    suspendedReason: status === 'suspended' ? suspendedReason.trim().slice(0, 300) : '',
+    suspendedReason: cleanReason,
+    lastAdminAuditLogId: logId,
     updatedAt: serverTimestamp(),
   });
 
-  const logId = generateSafeId('log');
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
     actorId: adminUser.uid,
     actorName: adminName,
     actorRole: 'admin',
-    action: status === 'suspended' ? 'user_suspended' : 'user_updated',
+    action,
     targetType: 'user',
     targetId: targetUser.uid,
     summary: `Usuario ${targetUser.displayName} actualizado: estado=${status}, cuenta=${accountType}.`,
@@ -1029,14 +1517,15 @@ export async function grantAdminRole(params: {
   if (!isOwnerAdminUser(adminUser)) {
     throw new Error('Solo el administrador propietario puede conceder permisos de administrador.');
   }
+  const logId = generateSafeId('log_adm_grant');
   const batch = writeBatch(db);
   batch.set(doc(db, 'admins', targetUid), {
     uid: targetUid,
     email: targetEmail.trim().slice(0, VALIDATION_LIMITS.EMAIL_MAX),
     grantedBy: adminUser.uid,
+    auditLogId: logId,
     createdAt: serverTimestamp(),
   });
-  const logId = generateSafeId('log');
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
     actorId: adminUser.uid,
@@ -1065,9 +1554,18 @@ export async function revokeAdminRole(params: {
   if (!isOwnerAdminUser(adminUser)) {
     throw new Error('Solo el administrador propietario puede revocar permisos de administrador.');
   }
+  const adminRef = doc(db, 'admins', targetUid);
+  const existingSnap = await getDoc(adminRef);
+  if (!existingSnap.exists()) {
+    return;
+  }
+  const existingData = existingSnap.data() as AdminRecord;
+  const logId = existingData.auditLogId
+    ? `rev_${existingData.auditLogId}`
+    : `rev_legacy_${targetUid}`;
+
   const batch = writeBatch(db);
-  batch.delete(doc(db, 'admins', targetUid));
-  const logId = generateSafeId('log');
+  batch.delete(adminRef);
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
     actorId: adminUser.uid,
@@ -1087,11 +1585,16 @@ export async function revokeAdminRole(params: {
 }
 
 export async function savePlatformSettings(
-  settings: Omit<PlatformSettings, 'updatedAt' | 'updatedBy'>,
+  settings: Omit<PlatformSettings, 'updatedAt' | 'updatedBy' | 'lastAuditLogId'>,
   adminUser: User,
   adminName: string
 ): Promise<void> {
-  const normalizedSettings: Omit<PlatformSettings, 'updatedAt' | 'updatedBy'> = {
+  if (!isOwnerAdminUser(adminUser)) {
+    throw new Error(
+      'Solo el administrador propietario puede modificar la configuración global de la plataforma.'
+    );
+  }
+  const normalizedSettings: Omit<PlatformSettings, 'updatedAt' | 'updatedBy' | 'lastAuditLogId'> = {
     ...settings,
     antiSnipingWindowSeconds: Math.max(
       0,
@@ -1102,13 +1605,14 @@ export async function savePlatformSettings(
       Math.min(VALIDATION_LIMITS.ANTI_SNIPING_EXTENSION_MAX, Math.round(settings.antiSnipingExtensionSeconds))
     ),
   };
+  const logId = generateSafeId('log_cfg');
   const batch = writeBatch(db);
   batch.set(doc(db, 'platformSettings', 'config'), {
     ...normalizedSettings,
+    lastAuditLogId: logId,
     updatedBy: adminUser.uid,
     updatedAt: serverTimestamp(),
   });
-  const logId = generateSafeId('log');
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
     actorId: adminUser.uid,
@@ -1128,11 +1632,11 @@ export async function savePlatformSettings(
 }
 
 /**
- * Acción explícita de administrador (ejecutada una única vez bajo demanda)
- * para inicializar los 6 lotes de demostración reales y la configuración base en Firestore.
+ * Acción explícita de administrador (ejecutada bajo demanda) para inicializar
+ * los lotes de demostración reales y la configuración base en Firestore,
+ * generando un registro de auditoría atómico obligatorio por cada operación.
  */
 export async function seedInitialShowcaseCatalog(adminUser: User, adminName: string): Promise<number> {
-  const batch = writeBatch(db);
   let count = 0;
 
   for (const item of SHOWCASE_AUCTIONS) {
@@ -1143,7 +1647,9 @@ export async function seedInitialShowcaseCatalog(adminUser: User, adminName: str
     const startsAt = Timestamp.fromDate(new Date(now));
     const durationMs = Math.max(12 * 3600 * 1000, toDate(item.auction.endsAt).getTime() - now);
     const endsAt = Timestamp.fromDate(new Date(now + durationMs));
+    const logId = `log_sub_${item.auction.id}`;
 
+    const batch = writeBatch(db);
     batch.set(doc(db, 'auctions', item.auction.id), {
       id: item.auction.id,
       slug: item.auction.slug,
@@ -1163,6 +1669,18 @@ export async function seedInitialShowcaseCatalog(adminUser: User, adminName: str
       highlights: item.auction.highlights,
       coverImage: item.auction.coverImage,
       galleryImages: item.auction.galleryImages,
+      youtubeVideoId: item.auction.youtubeVideoId || '',
+      itvStatus: item.auction.itvStatus,
+      mechanicalStatus: item.auction.mechanicalStatus,
+      engineStartStatus: item.auction.engineStartStatus,
+      drivableStatus: item.auction.drivableStatus,
+      pickupCondition: item.auction.pickupCondition,
+      conditionNotes: item.auction.conditionNotes || '',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: adminUser.uid,
+      sellerDeclarationAt: serverTimestamp(),
+      version: 1,
+      previousVersionId: '',
       sellerId: 'house_autosubastas',
       sellerName: item.auction.sellerName,
       startingPrice: item.auction.startingPrice,
@@ -1196,36 +1714,70 @@ export async function seedInitialShowcaseCatalog(adminUser: User, adminName: str
       updatedAt: serverTimestamp(),
     });
 
-    count++;
-  }
+    batch.set(
+      doc(db, 'auctions', item.auction.id, 'snapshots', 'approved'),
+      buildSnapshotPayloadFromAuction(
+        {
+          ...item.auction,
+          sellerId: 'house_autosubastas',
+          sellerDeclarationAccepted: true,
+          sellerDeclarationUserId: adminUser.uid,
+          version: 1,
+          previousVersionId: '',
+        },
+        adminUser.uid,
+        adminName
+      )
+    );
 
-  // Configuración inicial con todas las comisiones desactivadas
-  const settingsSnap = await getDoc(doc(db, 'platformSettings', 'config'));
-  if (!settingsSnap.exists()) {
-    batch.set(doc(db, 'platformSettings', 'config'), {
-      ...DEFAULT_PLATFORM_SETTINGS,
-      updatedBy: adminUser.uid,
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  if (count > 0 || !settingsSnap.exists()) {
-    const logId = generateSafeId('log');
     batch.set(doc(db, 'auditLogs', logId), {
       id: logId,
       actorId: adminUser.uid,
       actorName: adminName,
       actorRole: 'admin',
-      action: 'catalog_initialized',
-      targetType: 'system',
-      targetId: 'initial_catalog',
-      summary: `Catálogo inicial activado en Firestore (${count} lotes publicados).`,
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: item.auction.id,
+      summary: `Lote inicial publicado en catálogo: "${item.auction.title}".`,
       createdAt: serverTimestamp(),
     });
+
     try {
       await batch.commit();
+      count++;
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'auctions');
+      handleFirestoreError(error, OperationType.WRITE, `auctions/${item.auction.id}`);
+    }
+  }
+
+  // Configuración inicial (solo el administrador propietario puede crear /platformSettings/config)
+  if (isOwnerAdminUser(adminUser)) {
+    const settingsSnap = await getDoc(doc(db, 'platformSettings', 'config'));
+    if (!settingsSnap.exists()) {
+      const cfgLogId = generateSafeId('log_cfg');
+      const cfgBatch = writeBatch(db);
+      cfgBatch.set(doc(db, 'platformSettings', 'config'), {
+        ...DEFAULT_PLATFORM_SETTINGS,
+        lastAuditLogId: cfgLogId,
+        updatedBy: adminUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+      cfgBatch.set(doc(db, 'auditLogs', cfgLogId), {
+        id: cfgLogId,
+        actorId: adminUser.uid,
+        actorName: adminName,
+        actorRole: 'admin',
+        action: 'settings_updated',
+        targetType: 'platformSettings',
+        targetId: 'config',
+        summary: 'Configuración inicial de la plataforma creada en Firestore.',
+        createdAt: serverTimestamp(),
+      });
+      try {
+        await cfgBatch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, 'platformSettings/config');
+      }
     }
   }
 

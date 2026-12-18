@@ -17,7 +17,7 @@ export default function App() {
     <ErrorBoundary>
       <AuthProvider>
         <BrowserRouter>
-          <div className="min-h-screen flex flex-col bg-[#F8F8F6] text-[#111315]">
+          <div className="min-h-screen flex flex-col bg-[#F4F6F9] text-[#1E293B]">
             <Header />
             <div className="flex-1">
               <Routes>

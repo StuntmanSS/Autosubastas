@@ -63,11 +63,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const ownerFlag = isOwnerAdminUser(user);
     setIsOwnerAdmin(ownerFlag);
     try {
-      const [account, adminFlag] = await Promise.all([
-        ensureUserDocuments(user),
-        checkIsAdmin(user),
-      ]);
+      const account = await ensureUserDocuments(user);
       setUserAccount(account);
+      const adminFlag = await checkIsAdmin(user, account);
       setIsAdmin(adminFlag);
     } catch (err) {
       console.error('Error al cargar cuenta de usuario:', err);

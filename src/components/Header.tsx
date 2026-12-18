@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { PWAInstallButton } from './PWAComponents';
 
 export const Header: React.FC = () => {
-  const { firebaseUser, userAccount, isAdmin, openAuthModal, logout } = useAuth();
+  const { firebaseUser, userAccount, isAdmin, isOwnerAdmin, openAuthModal, logout } = useAuth();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -27,33 +27,36 @@ export const Header: React.FC = () => {
   }, []);
 
   const navLinkClass = (path: string) =>
-    `text-sm font-medium transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+    `text-sm font-medium transition-colors whitespace-nowrap shrink-0 py-1 ${
       location.pathname === path
-        ? 'text-[#111315] border-b border-[#B91C1C]'
-        : 'text-[#555D66] hover:text-[#111315]'
+        ? 'text-[#0F1E36] border-b-2 border-[#C2410C]'
+        : 'text-[#475569] hover:text-[#0F1E36]'
     }`;
 
   return (
-    <header className="sticky top-0 z-40 h-16 bg-white/95 backdrop-blur-sm border-b border-[#E4E6E8]">
-      <div className="mx-auto flex h-full max-w-[1280px] items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
-        {/* Zona 1: Wordmark limpio en una sola línea */}
+    <header className="sticky top-0 z-40 h-16 bg-white/95 backdrop-blur-md border-b border-[#DCE3EC]">
+      <div className="mx-auto flex h-full max-w-[1280px] items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
+        {/* Marca */}
         <Link
           to="/"
-          className="font-display text-xl font-semibold tracking-tight text-[#111315] whitespace-nowrap shrink-0"
+          className="flex items-center gap-2.5 whitespace-nowrap shrink-0 group"
+          aria-label="AutoSubastas — Inicio"
         >
-          AutoSubastas
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#0F1E36] text-white font-display text-sm font-bold tracking-tight group-hover:bg-[#1A2F50] transition-colors">
+            AS
+          </span>
+          <span className="font-display text-xl font-semibold tracking-tight text-[#0F1E36]">
+            AutoSubastas
+          </span>
         </Link>
 
-        {/* Zona 2: Enlaces de navegación sobrios en una sola línea */}
-        <nav
-          aria-label="Navegación principal"
-          className="hidden md:flex items-center gap-7"
-        >
+        {/* Navegación principal */}
+        <nav aria-label="Navegación principal" className="hidden md:flex items-center gap-7">
           <Link to="/" className={navLinkClass('/')}>
             Subastas
           </Link>
           <Link to="/publicar" className={navLinkClass('/publicar')}>
-            Publicar
+            Publicar vehículo
           </Link>
           <Link to="/como-funciona" className={navLinkClass('/como-funciona')}>
             Cómo funciona
@@ -70,13 +73,13 @@ export const Header: React.FC = () => {
           )}
         </nav>
 
-        {/* Zona 3: Acción principal única */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Acciones de sesión */}
+        <div className="flex items-center gap-2.5 shrink-0">
           {!firebaseUser ? (
             <button
               type="button"
               onClick={() => openAuthModal()}
-              className="hidden md:inline-flex items-center justify-center rounded-lg bg-[#111315] px-4 py-2 text-sm font-medium text-white hover:bg-[#272B30] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+              className="hidden md:inline-flex items-center justify-center rounded-lg bg-[#0F1E36] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1A2F50] transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
             >
               Acceder
             </button>
@@ -85,59 +88,63 @@ export const Header: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-2 rounded-lg border border-[#E4E6E8] bg-white px-3.5 py-2 text-sm font-medium text-[#111315] hover:bg-[#F8F8F6] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                className="inline-flex items-center gap-2 rounded-lg border border-[#DCE3EC] bg-white px-3.5 py-2 text-sm font-medium text-[#0F1E36] hover:bg-[#F4F6F9] transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
                 aria-expanded={menuOpen}
               >
                 <span className="max-w-[140px] truncate">
                   {userAccount?.displayName || firebaseUser.displayName || 'Mi perfil'}
                 </span>
-                <ChevronDown className="h-4 w-4 text-[#555D66] shrink-0" aria-hidden="true" />
+                <ChevronDown className="h-4 w-4 text-[#64748B] shrink-0" aria-hidden="true" />
               </button>
 
               {menuOpen && (
-                <div className="absolute right-0 mt-2 w-60 rounded-xl bg-white border border-[#E4E6E8] shadow-lg p-2 z-50">
-                  <div className="px-3 py-2 border-b border-[#E4E6E8]">
-                    <p className="text-xs font-medium text-[#111315] truncate">
+                <div className="absolute right-0 mt-2 w-64 rounded-xl bg-white border border-[#DCE3EC] shadow-xl p-2 z-50">
+                  <div className="px-3 py-2.5 border-b border-[#EDF1F7]">
+                    <p className="text-xs font-semibold text-[#0F1E36] truncate">
                       {userAccount?.displayName || firebaseUser.displayName}
                     </p>
-                    <p className="text-xs text-[#555D66] truncate">{firebaseUser.email}</p>
-                    <p className="mt-1 text-[11px] font-medium text-[#B91C1C]">
-                      {isAdmin ? 'Administrador general' : 'Usuario registrado'}
+                    <p className="text-xs text-[#64748B] truncate">{firebaseUser.email}</p>
+                    <p className="mt-1 text-[11px] font-semibold text-[#C2410C]">
+                      {isOwnerAdmin
+                        ? 'Administrador propietario'
+                        : isAdmin
+                          ? 'Administrador delegado'
+                          : 'Usuario verificado'}
                     </p>
                   </div>
 
                   <div className="py-1">
                     <Link
                       to="/mi-cuenta"
-                      className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#111315] hover:bg-[#F8F8F6]"
+                      className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#1E293B] hover:bg-[#F4F6F9]"
                     >
-                      <User className="h-4 w-4 text-[#555D66]" aria-hidden="true" />
+                      <User className="h-4 w-4 text-[#64748B]" aria-hidden="true" />
                       <span>Mi cuenta</span>
                     </Link>
                     <Link
                       to="/publicar"
-                      className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#111315] hover:bg-[#F8F8F6]"
+                      className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#1E293B] hover:bg-[#F4F6F9]"
                     >
-                      <PlusCircle className="h-4 w-4 text-[#555D66]" aria-hidden="true" />
+                      <PlusCircle className="h-4 w-4 text-[#64748B]" aria-hidden="true" />
                       <span>Publicar vehículo</span>
                     </Link>
                     {isAdmin && (
                       <Link
                         to="/admin"
-                        className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#111315] hover:bg-[#F8F8F6]"
+                        className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#0F1E36] font-medium hover:bg-[#F4F6F9]"
                       >
-                        <Shield className="h-4 w-4 text-[#B91C1C]" aria-hidden="true" />
+                        <Shield className="h-4 w-4 text-[#C2410C]" aria-hidden="true" />
                         <span>Panel de administración</span>
                       </Link>
                     )}
                   </div>
 
-                  <div className="px-2 py-1.5 border-t border-[#E4E6E8] space-y-1.5">
+                  <div className="px-2 py-1.5 border-t border-[#EDF1F7] space-y-1.5">
                     <PWAInstallButton variant="block" />
                     <button
                       type="button"
                       onClick={() => void logout()}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#555D66] hover:bg-[#F8F8F6] hover:text-[#111315]"
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#475569] hover:bg-[#F4F6F9] hover:text-[#0F1E36]"
                     >
                       <LogOut className="h-4 w-4" aria-hidden="true" />
                       <span>Cerrar sesión</span>
@@ -148,11 +155,11 @@ export const Header: React.FC = () => {
             </div>
           )}
 
-          {/* Botón menú móvil */}
+          {/* Menú móvil (>= 44px táctil) */}
           <button
             type="button"
             onClick={() => setMobileOpen((v) => !v)}
-            className="md:hidden inline-flex h-11 w-11 items-center justify-center rounded-lg border border-[#E4E6E8] text-[#111315]"
+            className="md:hidden inline-flex h-11 w-11 items-center justify-center rounded-lg border border-[#DCE3EC] text-[#0F1E36] hover:bg-[#F4F6F9]"
             aria-label={mobileOpen ? 'Cerrar menú' : 'Abrir menú'}
           >
             {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
@@ -160,31 +167,31 @@ export const Header: React.FC = () => {
         </div>
       </div>
 
-      {/* Menú móvil desplegable */}
+      {/* Cajón móvil */}
       {mobileOpen && (
-        <div className="md:hidden bg-white border-b border-[#E4E6E8] shadow-lg px-4 py-4 space-y-2">
+        <div className="md:hidden bg-white border-b border-[#DCE3EC] shadow-xl px-4 py-4 space-y-1.5">
           <Link
             to="/"
-            className="block rounded-lg px-3 py-3 text-base font-medium text-[#111315] hover:bg-[#F8F8F6]"
+            className="block rounded-lg px-3.5 py-3 text-base font-medium text-[#0F1E36] hover:bg-[#F4F6F9] min-h-[44px]"
           >
             Subastas
           </Link>
           <Link
             to="/publicar"
-            className="block rounded-lg px-3 py-3 text-base font-medium text-[#111315] hover:bg-[#F8F8F6]"
+            className="block rounded-lg px-3.5 py-3 text-base font-medium text-[#0F1E36] hover:bg-[#F4F6F9] min-h-[44px]"
           >
             Publicar vehículo
           </Link>
           <Link
             to="/como-funciona"
-            className="block rounded-lg px-3 py-3 text-base font-medium text-[#111315] hover:bg-[#F8F8F6]"
+            className="block rounded-lg px-3.5 py-3 text-base font-medium text-[#0F1E36] hover:bg-[#F4F6F9] min-h-[44px]"
           >
             Cómo funciona
           </Link>
           {firebaseUser && (
             <Link
               to="/mi-cuenta"
-              className="block rounded-lg px-3 py-3 text-base font-medium text-[#111315] hover:bg-[#F8F8F6]"
+              className="block rounded-lg px-3.5 py-3 text-base font-medium text-[#0F1E36] hover:bg-[#F4F6F9] min-h-[44px]"
             >
               Mi cuenta
             </Link>
@@ -192,13 +199,13 @@ export const Header: React.FC = () => {
           {isAdmin && (
             <Link
               to="/admin"
-              className="block rounded-lg px-3 py-3 text-base font-medium text-[#B91C1C] hover:bg-[#FEF2F2]"
+              className="block rounded-lg px-3.5 py-3 text-base font-semibold text-[#C2410C] hover:bg-[#FFF7ED] min-h-[44px]"
             >
               Administración
             </Link>
           )}
 
-          <div className="pt-3 border-t border-[#E4E6E8] space-y-2.5">
+          <div className="pt-3 border-t border-[#EDF1F7] space-y-2.5">
             <PWAInstallButton variant="block" />
             {!firebaseUser ? (
               <button
@@ -207,7 +214,7 @@ export const Header: React.FC = () => {
                   setMobileOpen(false);
                   openAuthModal();
                 }}
-                className="w-full rounded-lg bg-[#111315] px-4 py-3 text-sm font-medium text-white"
+                className="w-full rounded-lg bg-[#0F1E36] px-4 py-3 text-sm font-semibold text-white min-h-[46px]"
               >
                 Acceder o registrarse
               </button>
@@ -215,7 +222,7 @@ export const Header: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="w-full rounded-lg border border-[#D4D7DC] px-4 py-3 text-sm font-medium text-[#111315]"
+                className="w-full rounded-lg border border-[#DCE3EC] px-4 py-3 text-sm font-medium text-[#0F1E36] min-h-[46px]"
               >
                 Cerrar sesión ({userAccount?.displayName || firebaseUser.email})
               </button>

@@ -1,46 +1,33 @@
 @import "tailwindcss";
 
-@theme {
-  --font-display: "Fraunces", Georgia, Cambria, "Times New Roman", serif;
-  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-
-  --color-canvas: #F8F8F6;
-  --color-surface: #FFFFFF;
-  --color-ink: #111315;
-  --color-muted: #555D66;
-  --color-hairline: #E4E6E8;
-  --color-crimson: #B91C1C;
-  --color-crimson-hover: #991B1B;
-}
-
 @layer base {
+  :root {
+    --bg-canvas: #F4F6F9;
+    --bg-surface: #FFFFFF;
+    --bg-surface-muted: #EDF1F7;
+    --brand-navy: #0F1E36;
+    --brand-navy-hover: #1A2F50;
+    --text-primary: #1E293B;
+    --text-secondary: #475569;
+    --text-muted: #64748B;
+    --accent-primary: #C2410C;
+    --accent-hover: #9A3412;
+    --border-hairline: #DCE3EC;
+  }
+
   html {
-    font-family: var(--font-sans);
-    background-color: var(--color-canvas);
-    color: var(--color-ink);
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
     scroll-behavior: smooth;
   }
 
-  h1, h2, .font-display {
-    font-family: var(--font-display);
-    text-wrap: balance;
+  .font-display {
+    font-family: 'Fraunces', Georgia, serif;
+    letter-spacing: -0.02em;
   }
 
-  .tabular-nums {
-    font-variant-numeric: tabular-nums;
-  }
-
-  button, a, input, select, textarea {
-    outline-color: #B91C1C;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 }

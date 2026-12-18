@@ -1,5 +1,14 @@
 import type { Timestamp } from 'firebase/firestore';
-import type { Auction, AuctionStatus, VehicleCategory } from '../types/models';
+import type {
+  Auction,
+  AuctionStatus,
+  DrivableStatus,
+  EngineStartStatus,
+  ItvStatus,
+  MechanicalStatus,
+  PickupCondition,
+  VehicleCategory,
+} from '../types/models';
 
 export const CATEGORY_LABELS: Record<VehicleCategory, string> = {
   clasico: 'Clásicos',
@@ -11,6 +20,7 @@ export const CATEGORY_LABELS: Record<VehicleCategory, string> = {
 };
 
 export const STATUS_LABELS: Record<AuctionStatus, string> = {
+  draft: 'Borrador',
   pending_review: 'Pendiente de revisión',
   active: 'En directo',
   ended_sold: 'Adjudicada',
@@ -18,6 +28,77 @@ export const STATUS_LABELS: Record<AuctionStatus, string> = {
   rejected: 'Rechazada',
   cancelled: 'Cancelada',
 };
+
+export const ITV_STATUS_LABELS: Record<ItvStatus, string> = {
+  en_vigor: 'ITV en vigor',
+  caducada: 'ITV caducada',
+  sin_itv: 'Sin ITV',
+  desconocido: 'ITV desconocida',
+};
+
+export const ITV_STATUS_FORM_LABELS: Record<ItvStatus, string> = {
+  en_vigor: 'ITV en vigor',
+  caducada: 'ITV caducada',
+  sin_itv: 'Sin ITV',
+  desconocido: 'Estado desconocido',
+};
+
+export const MECHANICAL_STATUS_LABELS: Record<MechanicalStatus, string> = {
+  funciona_correctamente: 'Funciona correctamente',
+  averiado: 'Averiado',
+  funciona_con_averias: 'Funciona, pero presenta averías',
+  desconocido: 'Estado mecánico desconocido',
+};
+
+export const MECHANICAL_STATUS_SHORT_LABELS: Record<MechanicalStatus, string> = {
+  funciona_correctamente: 'Mecánica OK',
+  averiado: 'Averiado',
+  funciona_con_averias: 'Con averías',
+  desconocido: 'Mecánica desc.',
+};
+
+export const ENGINE_START_LABELS: Record<EngineStartStatus, string> = {
+  arranca: 'Arranca',
+  no_arranca: 'No arranca',
+  no_comprobado: 'No comprobado',
+};
+
+export const DRIVABLE_STATUS_LABELS: Record<DrivableStatus, string> = {
+  se_desplaza: 'Se desplaza por sus propios medios',
+  no_se_desplaza: 'No se desplaza',
+  no_comprobado: 'No comprobado',
+};
+
+export const PICKUP_CONDITION_LABELS: Record<PickupCondition, string> = {
+  comprador: 'Recogida y transporte a cargo del comprador',
+  entrega_vendedor: 'Posibilidad de entrega por parte del vendedor',
+  acordar: 'Transporte a acordar con el vendedor',
+};
+
+export function resolveItvStatus(value?: ItvStatus | null): ItvStatus {
+  if (value && value in ITV_STATUS_LABELS) return value;
+  return 'desconocido';
+}
+
+export function resolveMechanicalStatus(value?: MechanicalStatus | null): MechanicalStatus {
+  if (value && value in MECHANICAL_STATUS_LABELS) return value;
+  return 'desconocido';
+}
+
+export function resolveEngineStartStatus(value?: EngineStartStatus | null): EngineStartStatus {
+  if (value && value in ENGINE_START_LABELS) return value;
+  return 'no_comprobado';
+}
+
+export function resolveDrivableStatus(value?: DrivableStatus | null): DrivableStatus {
+  if (value && value in DRIVABLE_STATUS_LABELS) return value;
+  return 'no_comprobado';
+}
+
+export function resolvePickupCondition(value?: PickupCondition | null): PickupCondition {
+  if (value && value in PICKUP_CONDITION_LABELS) return value;
+  return 'comprador';
+}
 
 export function isAuctionEffectivelyEnded(
   auction: Pick<Auction, 'status' | 'endsAt'>,

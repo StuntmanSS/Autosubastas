@@ -4,20 +4,22 @@ import { PWAInstallButton } from './PWAComponents';
 
 export const Footer: React.FC = () => {
   return (
-    <footer className="mt-20 border-t border-[#E4E6E8] bg-white">
+    <footer className="mt-20 bg-[#0F1E36] text-white">
       <div className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-12">
         <div className="grid grid-cols-1 gap-10 md:grid-cols-4">
           <div className="md:col-span-2">
-            <Link
-              to="/"
-              className="font-display text-xl font-semibold tracking-tight text-[#111315]"
-            >
-              AutoSubastas
+            <Link to="/" className="inline-flex items-center gap-2.5">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-white text-[#0F1E36] font-display text-sm font-bold">
+                AS
+              </span>
+              <span className="font-display text-xl font-semibold tracking-tight text-white">
+                AutoSubastas
+              </span>
             </Link>
-            <p className="mt-3 max-w-md text-sm text-[#555D66] leading-relaxed">
+            <p className="mt-3.5 max-w-md text-sm text-[#CBD5E1] leading-relaxed">
               Portal español de subastas online para vehículos clásicos, deportivos, de colección
-              y segunda mano. Pujas auditadas en tiempo real y enlaces individuales listos para
-              compartir en redes sociales.
+              y de segunda mano. Anuncios inmutables tras aprobación, estado mecánico e ITV
+              declarados y pujas auditadas en tiempo real.
             </p>
             <div className="mt-5">
               <PWAInstallButton variant="compact" />
@@ -25,25 +27,27 @@ export const Footer: React.FC = () => {
           </div>
 
           <div>
-            <h3 className="text-sm font-semibold text-[#111315]">Plataforma</h3>
-            <ul className="mt-3 space-y-2.5 text-sm text-[#555D66]">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
+              Plataforma
+            </h3>
+            <ul className="mt-3.5 space-y-2.5 text-sm text-[#E2E8F0]">
               <li>
-                <Link to="/" className="hover:text-[#111315] transition-colors">
+                <Link to="/" className="hover:text-white transition-colors">
                   Subastas activas
                 </Link>
               </li>
               <li>
-                <Link to="/publicar" className="hover:text-[#111315] transition-colors">
+                <Link to="/publicar" className="hover:text-white transition-colors">
                   Publicar vehículo
                 </Link>
               </li>
               <li>
-                <Link to="/como-funciona" className="hover:text-[#111315] transition-colors">
+                <Link to="/como-funciona" className="hover:text-white transition-colors">
                   Cómo funciona y normas
                 </Link>
               </li>
               <li>
-                <Link to="/mi-cuenta" className="hover:text-[#111315] transition-colors">
+                <Link to="/mi-cuenta" className="hover:text-white transition-colors">
                   Área de usuario
                 </Link>
               </li>
@@ -51,17 +55,19 @@ export const Footer: React.FC = () => {
           </div>
 
           <div>
-            <h3 className="text-sm font-semibold text-[#111315]">Garantías</h3>
-            <ul className="mt-3 space-y-2.5 text-sm text-[#555D66]">
-              <li>0 € de comisión en lanzamiento</li>
-              <li>Pujas verificadas con protección anti-sniping</li>
-              <li>Precios de reserva estrictamente privados</li>
-              <li>Historial de actividad auditable</li>
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
+              Garantías técnicas
+            </h3>
+            <ul className="mt-3.5 space-y-2.5 text-sm text-[#CBD5E1]">
+              <li>Fichas inmutables con instantánea de aprobación</li>
+              <li>Estado mecánico, ITV y recogida visibles</li>
+              <li>Pujas atómicas con protección anti-sniping</li>
+              <li>Precios de reserva estrictamente confidenciales</li>
             </ul>
           </div>
         </div>
 
-        <div className="mt-10 pt-6 border-t border-[#E4E6E8] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-[#6B7280]">
+        <div className="mt-10 pt-6 border-t border-white/10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-[#94A3B8]">
           <p>© {new Date().getFullYear()} AutoSubastas. Todos los derechos reservados.</p>
           <p>España · Precios en euros (€)</p>
         </div>

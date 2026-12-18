@@ -1,452 +1,507 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Search, SlidersHorizontal } from 'lucide-react';
+import { ArrowRight, Clock, MapPin, Search, SlidersHorizontal } from 'lucide-react';
 import { AuctionCard } from '../components/AuctionCard';
+import { VehicleConditionCompactLabels } from '../components/VehicleConditionBadges';
 import { VehicleImage } from '../components/VehicleImage';
 import { useAuth } from '../context/AuthContext';
 import { SHOWCASE_AUCTIONS } from '../data/showcaseCatalog';
 import {
   CATEGORY_LABELS,
+  ITV_STATUS_LABELS,
+  MECHANICAL_STATUS_LABELS,
   formatCurrencyEur,
   formatKilometers,
   getCountdown,
-  isAuctionEffectivelyEnded,
   toDate,
 } from '../lib/format';
-import { listPublicAuctions } from '../services/auctionService';
-import type { Auction, VehicleCategory } from '../types/models';
+import { listPublicAuctions, seedInitialShowcaseCatalog } from '../services/auctionService';
+import type { Auction, ItvStatus, MechanicalStatus, VehicleCategory } from '../types/models';
 
-type SortOption = 'ending_soon' | 'highest_bid' | 'lowest_bid' | 'newest';
-type OriginFilter = 'all' | 'real' | 'demo';
+type SortOption = 'ending_soon' | 'newest' | 'highest_bid' | 'lowest_bid';
 
-const CATEGORY_TABS: Array<{ id: 'all' | VehicleCategory; label: string }> = [
-  { id: 'all', label: 'Todos' },
-  { id: 'clasico', label: 'Clásicos' },
-  { id: 'deportivo', label: 'Deportivos' },
-  { id: 'coleccion', label: 'Colección' },
-  { id: 'segunda_mano', label: 'Segunda mano' },
-  { id: 'todoterreno', label: '4x4' },
+const ALL_CATEGORIES: Array<{ value: 'all' | VehicleCategory; label: string }> = [
+  { value: 'all', label: 'Todas' },
+  { value: 'clasico', label: CATEGORY_LABELS.clasico },
+  { value: 'deportivo', label: CATEGORY_LABELS.deportivo },
+  { value: 'coleccion', label: CATEGORY_LABELS.coleccion },
+  { value: 'segunda_mano', label: CATEGORY_LABELS.segunda_mano },
+  { value: 'todoterreno', label: CATEGORY_LABELS.todoterreno },
+  { value: 'moto', label: CATEGORY_LABELS.moto },
 ];
 
 export const HomePage: React.FC = () => {
-  const { settings } = useAuth();
-  const [liveAuctions, setLiveAuctions] = useState<Auction[]>([]);
+  const { firebaseUser, userAccount, isAdmin } = useAuth();
+  const [auctions, setAuctions] = useState<Auction[]>([]);
+  const [usingPreviewFallback, setUsingPreviewFallback] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [seeding, setSeeding] = useState(false);
+  const [seedMessage, setSeedMessage] = useState<string | null>(null);
 
-  const [selectedCategory, setSelectedCategory] = useState<'all' | VehicleCategory>('all');
-  const [statusFilter, setStatusFilter] = useState<'active' | 'ended' | 'all'>('active');
-  const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
+  const [category, setCategory] = useState<'all' | VehicleCategory>('all');
+  const [itvFilter, setItvFilter] = useState<'all' | ItvStatus>('all');
+  const [mechanicalFilter, setMechanicalFilter] = useState<'all' | MechanicalStatus>('all');
   const [sortBy, setSortBy] = useState<SortOption>('ending_soon');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const fetchCatalog = useCallback(async () => {
+  const loadCatalog = async () => {
     setLoading(true);
-    setLoadError(null);
     try {
-      const data = await listPublicAuctions(40);
-      setLiveAuctions(data);
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      if (raw.includes('Missing or insufficient permissions')) {
-        setLoadError(
-          'Firestore ha rechazado la lectura de subastas por permisos. Verifica las reglas desplegadas en Firebase.'
-        );
+      const live = await listPublicAuctions(36);
+      if (live.length > 0) {
+        setAuctions(live);
+        setUsingPreviewFallback(false);
       } else {
-        setLoadError(
-          'No se pudo leer el catálogo real desde Firestore. Se muestran únicamente los ejemplos ficticios locales.'
-        );
+        setAuctions(SHOWCASE_AUCTIONS.map((s) => s.auction));
+        setUsingPreviewFallback(true);
       }
+    } catch (err) {
+      console.error('Error cargando catálogo:', err);
+      setAuctions(SHOWCASE_AUCTIONS.map((s) => s.auction));
+      setUsingPreviewFallback(true);
     } finally {
       setLoading(false);
     }
-  }, []);
+  };
 
   useEffect(() => {
-    void fetchCatalog();
-  }, [fetchCatalog]);
+    void loadCatalog();
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
-  // Combinar anuncios reales persistidos en Firestore (siempre primero) + ejemplos ficticios marcados
-  const demoAuctions = useMemo(() => {
-    const realIds = new Set(liveAuctions.map((a) => a.id));
-    return SHOWCASE_AUCTIONS.map((s) => s.auction).filter((demo) => !realIds.has(demo.id));
-  }, [liveAuctions]);
+  const handleSeedCatalog = async () => {
+    if (!firebaseUser || !isAdmin) return;
+    setSeeding(true);
+    setSeedMessage(null);
+    try {
+      const created = await seedInitialShowcaseCatalog(
+        firebaseUser,
+        userAccount?.displayName || firebaseUser.displayName || 'Administrador'
+      );
+      setSeedMessage(
+        created > 0
+          ? `Se han activado ${created} subastas reales en Firestore.`
+          : 'El catálogo ya está activo en Firestore.'
+      );
+      await loadCatalog();
+    } catch (err) {
+      setSeedMessage(err instanceof Error ? err.message : 'No se pudo inicializar el catálogo.');
+    } finally {
+      setSeeding(false);
+    }
+  };
 
-  const catalogSource: Auction[] = useMemo(() => {
-    return [...liveAuctions, ...demoAuctions];
-  }, [liveAuctions, demoAuctions]);
+  const activeAuctions = useMemo(
+    () =>
+      auctions.filter((a) => a.status === 'active' && toDate(a.endsAt).getTime() > nowMs),
+    [auctions, nowMs]
+  );
 
   const heroAuction = useMemo(() => {
-    return (
-      liveAuctions.find((a) => a.featured && !isAuctionEffectivelyEnded(a, nowMs)) ||
-      liveAuctions.find((a) => !isAuctionEffectivelyEnded(a, nowMs)) ||
-      demoAuctions[0] ||
-      catalogSource[0]
-    );
-  }, [liveAuctions, demoAuctions, catalogSource, nowMs]);
+    const pool = activeAuctions.length > 0 ? activeAuctions : auctions;
+    return pool.find((a) => a.featured) || pool[0] || null;
+  }, [activeAuctions, auctions]);
 
-  const filteredAuctions = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
-    return catalogSource
-      .filter((a) => {
-        if (originFilter === 'real' && a.isShowcasePreview) return false;
-        if (originFilter === 'demo' && !a.isShowcasePreview) return false;
-        const effectivelyEnded = isAuctionEffectivelyEnded(a, nowMs);
-        if (statusFilter === 'active' && effectivelyEnded) return false;
-        if (statusFilter === 'ended' && !effectivelyEnded) return false;
-        if (selectedCategory !== 'all' && a.category !== selectedCategory) return false;
-        if (q) {
-          const hay = `${a.title} ${a.make} ${a.model} ${a.location} ${a.province} ${a.year}`.toLowerCase();
-          return hay.includes(q);
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        // Anuncios reales de Firestore siempre por delante de los ejemplos ficticios
-        if (Boolean(a.isShowcasePreview) !== Boolean(b.isShowcasePreview)) {
-          return a.isShowcasePreview ? 1 : -1;
-        }
-        const priceA = a.currentBid > 0 ? a.currentBid : a.startingPrice;
-        const priceB = b.currentBid > 0 ? b.currentBid : b.startingPrice;
-        if (sortBy === 'ending_soon') {
-          return toDate(a.endsAt).getTime() - toDate(b.endsAt).getTime();
-        }
-        if (sortBy === 'highest_bid') return priceB - priceA;
-        if (sortBy === 'lowest_bid') return priceA - priceB;
+  const endingSoonAuctions = useMemo(() => {
+    return [...activeAuctions]
+      .filter((a) => !heroAuction || a.id !== heroAuction.id)
+      .sort((a, b) => toDate(a.endsAt).getTime() - toDate(b.endsAt).getTime())
+      .slice(0, 3);
+  }, [activeAuctions, heroAuction]);
+
+  const hasActiveFilters =
+    category !== 'all' ||
+    itvFilter !== 'all' ||
+    mechanicalFilter !== 'all' ||
+    searchQuery.trim().length > 0;
+
+  const filteredCatalog = useMemo(() => {
+    const term = searchQuery.trim().toLowerCase();
+    const list = auctions.filter((item) => {
+      if (category !== 'all' && item.category !== category) return false;
+      if (itvFilter !== 'all' && (item.itvStatus || 'desconocido') !== itvFilter) return false;
+      if (
+        mechanicalFilter !== 'all' &&
+        (item.mechanicalStatus || 'desconocido') !== mechanicalFilter
+      ) {
+        return false;
+      }
+      if (!term) return true;
+      return (
+        item.title.toLowerCase().includes(term) ||
+        item.make.toLowerCase().includes(term) ||
+        item.model.toLowerCase().includes(term) ||
+        item.location.toLowerCase().includes(term) ||
+        item.province.toLowerCase().includes(term) ||
+        String(item.year).includes(term)
+      );
+    });
+
+    return list.sort((a, b) => {
+      if (sortBy === 'newest') {
         return toDate(b.createdAt).getTime() - toDate(a.createdAt).getTime();
-      });
-  }, [catalogSource, nowMs, originFilter, searchTerm, selectedCategory, sortBy, statusFilter]);
+      }
+      if (sortBy === 'highest_bid') {
+        return (b.currentBid || b.startingPrice) - (a.currentBid || a.startingPrice);
+      }
+      if (sortBy === 'lowest_bid') {
+        return (a.currentBid || a.startingPrice) - (b.currentBid || b.startingPrice);
+      }
+      return toDate(a.endsAt).getTime() - toDate(b.endsAt).getTime();
+    });
+  }, [auctions, category, itvFilter, mechanicalFilter, searchQuery, sortBy]);
 
   const heroCountdown = heroAuction ? getCountdown(heroAuction.endsAt, nowMs) : null;
-  const heroPrice = heroAuction
-    ? heroAuction.currentBid > 0
-      ? heroAuction.currentBid
-      : heroAuction.startingPrice
-    : 0;
 
   return (
-    <main className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-8 sm:py-10">
-      {/* Sección 1: Hero editorial 2 columnas */}
+    <main className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-6 sm:py-9 space-y-12">
+      {/* Aviso discreto cuando el catálogo todavía muestra ejemplos locales */}
+      {usingPreviewFallback && (
+        <div className="rounded-xl bg-[#0F1E36] text-white px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="text-xs sm:text-sm text-[#E2E8F0] leading-relaxed">
+            <strong className="text-white">Catálogo de muestra activo:</strong> todavía no hay
+            vehículos publicados en la base de datos. Publica el primer vehículo real o carga los
+            lotes de prueba desde administración.
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <Link
+              to="/publicar"
+              className="rounded-lg bg-[#C2410C] px-4 py-2 text-xs font-semibold text-white hover:bg-[#9A3412] transition-colors min-h-[38px] inline-flex items-center"
+            >
+              Publicar vehículo
+            </Link>
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={seeding}
+                onClick={() => void handleSeedCatalog()}
+                className="rounded-lg border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20 disabled:opacity-60 transition-colors min-h-[38px]"
+              >
+                {seeding ? 'Activando...' : 'Cargar lotes de prueba'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {seedMessage && (
+        <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-3 text-xs font-medium text-[#166534]">
+          {seedMessage}
+        </div>
+      )}
+
+      {/* SECCIÓN 1: SUBASTA DESTACADA (HERO EDITORIAL) */}
       {heroAuction && (
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch rounded-2xl bg-white border border-[#E4E6E8] overflow-hidden">
-          <div className="lg:col-span-5 flex flex-col justify-between p-6 sm:p-8 lg:p-10">
-            <div>
-              <div className="flex items-center flex-wrap gap-2 text-xs text-[#555D66]">
-                <span
-                  className={
-                    heroAuction.isShowcasePreview
-                      ? 'font-semibold text-[#92400E]'
-                      : 'font-semibold text-[#166534]'
-                  }
-                >
-                  {heroAuction.isShowcasePreview
-                    ? 'Ejemplo ficticio de demostración'
-                    : 'Anuncio real en directo'}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{CATEGORY_LABELS[heroAuction.category]}</span>
-                <span aria-hidden="true">·</span>
-                <span>{heroAuction.location}</span>
+        <section
+          aria-label="Subasta destacada"
+          className="overflow-hidden rounded-2xl bg-white border border-[#DCE3EC] shadow-sm"
+        >
+          <div className="grid grid-cols-1 lg:grid-cols-12">
+            <Link
+              to={`/subasta/${heroAuction.slug || heroAuction.id}`}
+              className="lg:col-span-7 relative aspect-[16/10] lg:aspect-auto lg:min-h-[420px] overflow-hidden bg-[#E5EAF2] block"
+            >
+              <VehicleImage
+                src={heroAuction.coverImage}
+                alt={heroAuction.title}
+                loading="eager"
+                className="h-full w-full object-cover transition-transform duration-500 hover:scale-[1.02]"
+              />
+              <div className="absolute left-4 top-4 inline-flex items-center gap-2 rounded-md bg-[#0F1E36]/90 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-sm">
+                <span>Subasta destacada</span>
+              </div>
+            </Link>
+
+            <div className="lg:col-span-5 p-6 sm:p-8 flex flex-col justify-between bg-white">
+              <div>
+                <div className="flex items-center flex-wrap gap-2 text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+                  <span>{CATEGORY_LABELS[heroAuction.category]}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 normal-case font-medium text-[#475569]">
+                    <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+                    {heroAuction.location}, {heroAuction.province}
+                  </span>
+                </div>
+
+                <h1 className="mt-2.5 font-display text-2xl sm:text-3xl font-semibold text-[#0F1E36] leading-tight">
+                  <Link
+                    to={`/subasta/${heroAuction.slug || heroAuction.id}`}
+                    className="hover:text-[#C2410C] transition-colors"
+                  >
+                    {heroAuction.title}
+                  </Link>
+                </h1>
+
+                <p className="mt-2 text-xs sm:text-sm text-[#475569] font-mono tabular-nums">
+                  {heroAuction.year} · {formatKilometers(heroAuction.mileageKm)} ·{' '}
+                  {heroAuction.powerHp} CV · {heroAuction.transmission}
+                </p>
+
+                <div className="mt-4">
+                  <VehicleConditionCompactLabels
+                    itvStatus={heroAuction.itvStatus}
+                    mechanicalStatus={heroAuction.mechanicalStatus}
+                  />
+                </div>
+
+                <p className="mt-4 text-sm text-[#475569] leading-relaxed line-clamp-3">
+                  {heroAuction.description}
+                </p>
               </div>
 
-              <h1 className="mt-3 font-display text-[clamp(2rem,3.6vw,3rem)] font-semibold leading-[1.1] tracking-tight text-[#111315]">
-                {heroAuction.title}
-              </h1>
+              <div className="mt-6 pt-5 border-t border-[#EDF1F7] space-y-4">
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <span className="block text-xs font-medium text-[#64748B]">
+                      {heroAuction.currentBid > 0 ? 'Puja actual' : 'Precio de salida'}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-2xl sm:text-3xl font-semibold tabular-nums text-[#0F1E36]">
+                      {formatCurrencyEur(
+                        heroAuction.currentBid > 0
+                          ? heroAuction.currentBid
+                          : heroAuction.startingPrice
+                      )}
+                    </span>
+                    <span className="text-xs text-[#64748B]">
+                      {heroAuction.bidCount} {heroAuction.bidCount === 1 ? 'puja' : 'pujas'} ·{' '}
+                      {heroAuction.hasReserve
+                        ? heroAuction.reserveMet
+                          ? 'Reserva alcanzada'
+                          : 'Con reserva'
+                        : 'Sin reserva'}
+                    </span>
+                  </div>
 
-              <p className="mt-4 text-sm sm:text-[15px] leading-relaxed text-[#555D66] line-clamp-3">
-                {heroAuction.description}
-              </p>
+                  <div>
+                    <span className="block text-xs font-medium text-[#64748B]">
+                      Tiempo restante
+                    </span>
+                    <span
+                      className={`mt-0.5 inline-flex items-center gap-1.5 font-mono text-2xl sm:text-3xl font-semibold tabular-nums ${
+                        heroCountdown?.urgent ? 'text-[#C2410C]' : 'text-[#0F1E36]'
+                      }`}
+                    >
+                      <Clock className="h-5 w-5 shrink-0" aria-hidden="true" />
+                      <span>{heroCountdown?.compact || '—'}</span>
+                    </span>
+                    <span className="block text-xs text-[#64748B]">
+                      Protección anti-sniping activa
+                    </span>
+                  </div>
+                </div>
 
-              <div className="mt-6 grid grid-cols-3 gap-4 pt-5 border-t border-[#ECEEEB]">
-                <div>
-                  <span className="block text-xs text-[#6B7280]">
-                    {heroAuction.currentBid > 0 ? 'Puja actual' : 'Salida'}
-                  </span>
-                  <span className="mt-1 block font-mono text-lg sm:text-xl font-semibold tabular-nums text-[#111315]">
-                    {formatCurrencyEur(heroPrice)}
-                  </span>
-                </div>
-                <div>
-                  <span className="block text-xs text-[#6B7280]">Tiempo restante</span>
-                  <span className="mt-1 block font-mono text-lg sm:text-xl font-semibold tabular-nums text-[#111315]">
-                    {heroCountdown?.compact}
-                  </span>
-                </div>
-                <div>
-                  <span className="block text-xs text-[#6B7280]">Kilometraje</span>
-                  <span className="mt-1 block font-mono text-base sm:text-lg font-medium tabular-nums text-[#111315]">
-                    {formatKilometers(heroAuction.mileageKm)}
-                  </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <Link
+                    to={`/subasta/${heroAuction.slug || heroAuction.id}`}
+                    className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-[#C2410C] px-5 py-3 text-sm font-semibold text-white hover:bg-[#9A3412] transition-colors min-h-[46px]"
+                  >
+                    <span>Ver subasta y pujar</span>
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </Link>
+                  <Link
+                    to="/publicar"
+                    className="inline-flex items-center justify-center rounded-lg border border-[#DCE3EC] bg-white px-4 py-3 text-sm font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] transition-colors min-h-[46px]"
+                  >
+                    Vender vehículo
+                  </Link>
                 </div>
               </div>
-            </div>
-
-            <div className="mt-8 flex flex-wrap items-center gap-4">
-              <Link
-                to={`/subasta/${heroAuction.slug || heroAuction.id}`}
-                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#B91C1C] px-6 py-3 text-sm font-semibold text-white hover:bg-[#991B1B] transition-colors whitespace-nowrap min-h-[44px]"
-              >
-                <span>{heroAuction.isShowcasePreview ? 'Ver ficha de ejemplo' : 'Ver lote y pujar'}</span>
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
-              <Link
-                to="/publicar"
-                className="inline-flex items-center justify-center rounded-lg px-2 py-2 text-sm font-medium text-[#111315] underline underline-offset-4 decoration-[#D4D7DC] hover:decoration-[#111315] transition-colors whitespace-nowrap"
-              >
-                Subastar mi vehículo
-              </Link>
             </div>
           </div>
-
-          <Link
-            to={`/subasta/${heroAuction.slug || heroAuction.id}`}
-            className="lg:col-span-7 relative min-h-[260px] sm:min-h-[360px] lg:min-h-[440px] bg-[#ECEEEB] block overflow-hidden group"
-          >
-            <VehicleImage
-              src={heroAuction.coverImage}
-              alt={heroAuction.title}
-              loading="eager"
-              className="h-full w-full lg:h-full object-cover transition-transform duration-500 group-hover:scale-[1.02]"
-            />
-          </Link>
         </section>
       )}
 
-      {/* Sección 2: Catálogo de subastas (reales en Firestore + ejemplos ficticios claramente identificados) */}
-      <section className="mt-14">
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-          <div>
-            <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#111315]">
-              Catálogo de subastas
-            </h2>
-            <p className="mt-1 text-sm text-[#555D66]">
-              {liveAuctions.length} {liveAuctions.length === 1 ? 'anuncio real' : 'anuncios reales'} en
-              Firestore · {demoAuctions.length} ejemplos ficticios de muestra ·{' '}
-              {settings.commissionsEnabled
-                ? `Comisión: ${settings.buyerCommissionEur} € comprador / ${settings.sellerCommissionEur} € vendedor`
-                : 'Lanzamiento sin comisiones (0 €)'}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 self-start">
-            <div className="flex items-center gap-1 p-1 bg-[#ECEEEB] rounded-lg">
-              {(
-                [
-                  { id: 'all', label: 'Todos' },
-                  { id: 'real', label: `Reales (${liveAuctions.length})` },
-                  { id: 'demo', label: `Ejemplos (${demoAuctions.length})` },
-                ] as const
-              ).map((org) => (
-                <button
-                  key={org.id}
-                  type="button"
-                  onClick={() => setOriginFilter(org.id)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    originFilter === org.id
-                      ? 'bg-white text-[#111315] shadow-xs'
-                      : 'text-[#555D66] hover:text-[#111315]'
-                  }`}
-                >
-                  {org.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-1 p-1 bg-[#ECEEEB] rounded-lg">
-              {(
-                [
-                  { id: 'active', label: 'En directo' },
-                  { id: 'ended', label: 'Finalizadas' },
-                  { id: 'all', label: 'Todas' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    statusFilter === tab.id
-                      ? 'bg-white text-[#111315] shadow-xs'
-                      : 'text-[#555D66] hover:text-[#111315]'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Barra de filtros y búsqueda */}
-        <div className="mt-6 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4 pb-6 border-b border-[#E4E6E8]">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0">
-            {CATEGORY_TABS.map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setSelectedCategory(cat.id)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[38px] ${
-                  selectedCategory === cat.id
-                    ? 'bg-[#111315] text-white'
-                    : 'bg-white border border-[#E4E6E8] text-[#555D66] hover:text-[#111315]'
-                }`}
+      {/* SECCIÓN 2: PRÓXIMAS A FINALIZAR */}
+      {!loading && !hasActiveFilters && endingSoonAuctions.length > 0 && (
+        <section aria-labelledby="ending-soon-heading" className="space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+            <div>
+              <h2
+                id="ending-soon-heading"
+                className="font-display text-2xl font-semibold text-[#0F1E36]"
               >
-                {cat.label}
-              </button>
+                Próximas a finalizar
+              </h2>
+              <p className="mt-1 text-sm text-[#64748B]">
+                Vehículos con cierre más cercano y extensión automática anti-sniping.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSortBy('ending_soon');
+                document.getElementById('catalogo-completo')?.scrollIntoView({ behavior: 'smooth' });
+              }}
+              className="text-xs font-semibold text-[#0F1E36] hover:text-[#C2410C] inline-flex items-center gap-1 self-start sm:self-auto"
+            >
+              <span>Ver todas por cierre</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {endingSoonAuctions.map((lot) => (
+              <AuctionCard key={lot.id} auction={lot} nowMs={nowMs} />
             ))}
           </div>
+        </section>
+      )}
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-            <div className="relative flex-1 sm:w-64">
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#6B7280]"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Buscar marca, modelo o ciudad..."
-                className="w-full rounded-lg border border-[#E4E6E8] bg-white pl-9 pr-3 py-2 text-sm text-[#111315] placeholder:text-[#8A9199] min-h-[40px]"
-              />
-            </div>
+      {/* SECCIÓN 3: BUSCADOR, CATEGORÍAS, FILTROS Y ÚLTIMOS VEHÍCULOS PUBLICADOS */}
+      <section
+        id="catalogo-completo"
+        aria-labelledby="latest-catalog-heading"
+        className="space-y-6"
+      >
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <h2
+              id="latest-catalog-heading"
+              className="font-display text-2xl sm:text-3xl font-semibold text-[#0F1E36]"
+            >
+              {hasActiveFilters ? 'Resultados de búsqueda' : 'Últimos vehículos publicados'}
+            </h2>
+            <p className="mt-1 text-sm text-[#64748B]">
+              Filtra por categoría, estado de ITV, mecánica o busca directamente por marca, modelo y
+              ciudad.
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-[#64748B]">
+            {filteredCatalog.length} {filteredCatalog.length === 1 ? 'vehículo' : 'vehículos'}
+          </span>
+        </div>
 
-            <div className="relative flex items-center">
+        {/* Barra de categorías */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          {ALL_CATEGORIES.map((cat) => (
+            <button
+              key={cat.value}
+              type="button"
+              onClick={() => setCategory(cat.value)}
+              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+                category === cat.value
+                  ? 'bg-[#0F1E36] text-white'
+                  : 'bg-white border border-[#DCE3EC] text-[#475569] hover:border-[#0F1E36]/40 hover:text-[#0F1E36]'
+              }`}
+            >
+              {cat.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Buscador + Filtros estructurados (ITV, Estado mecánico, Orden) */}
+        <div className="rounded-xl bg-white border border-[#DCE3EC] p-4 grid grid-cols-1 md:grid-cols-12 gap-3">
+          <div className="md:col-span-5 relative">
+            <Search
+              className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#64748B]"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar marca, modelo, año o ciudad..."
+              aria-label="Buscar vehículos"
+              className="w-full rounded-lg border border-[#DCE3EC] bg-[#F4F6F9] pl-10 pr-3.5 py-2.5 text-sm text-[#1E293B] placeholder:text-[#64748B] focus:bg-white focus:border-[#0F1E36] focus:outline-none min-h-[44px]"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <select
+              aria-label="Filtrar por estado de ITV"
+              value={itvFilter}
+              onChange={(e) => setItvFilter(e.target.value as 'all' | ItvStatus)}
+              className="w-full rounded-lg border border-[#DCE3EC] bg-white px-3 py-2.5 text-xs font-medium text-[#1E293B] min-h-[44px]"
+            >
+              <option value="all">ITV: Todas</option>
+              {(Object.keys(ITV_STATUS_LABELS) as ItvStatus[]).map((key) => (
+                <option key={key} value={key}>
+                  {ITV_STATUS_LABELS[key]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-3">
+            <select
+              aria-label="Filtrar por estado mecánico"
+              value={mechanicalFilter}
+              onChange={(e) => setMechanicalFilter(e.target.value as 'all' | MechanicalStatus)}
+              className="w-full rounded-lg border border-[#DCE3EC] bg-white px-3 py-2.5 text-xs font-medium text-[#1E293B] min-h-[44px]"
+            >
+              <option value="all">Mecánica: Todas</option>
+              {(Object.keys(MECHANICAL_STATUS_LABELS) as MechanicalStatus[]).map((key) => (
+                <option key={key} value={key}>
+                  {MECHANICAL_STATUS_LABELS[key]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-2">
+            <div className="relative">
               <SlidersHorizontal
-                className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[#6B7280]"
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#64748B]"
                 aria-hidden="true"
               />
               <select
                 aria-label="Ordenar subastas"
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as SortOption)}
-                className="w-full sm:w-auto rounded-lg border border-[#E4E6E8] bg-white pl-8 pr-8 py-2 text-sm text-[#111315] min-h-[40px]"
+                className="w-full rounded-lg border border-[#DCE3EC] bg-white pl-8 pr-2.5 py-2.5 text-xs font-medium text-[#1E293B] min-h-[44px]"
               >
-                <option value="ending_soon">Finalizan pronto</option>
+                <option value="ending_soon">Cierre más próximo</option>
+                <option value="newest">Más recientes</option>
                 <option value="highest_bid">Puja más alta</option>
                 <option value="lowest_bid">Puja más baja</option>
-                <option value="newest">Más recientes</option>
               </select>
             </div>
           </div>
         </div>
 
-        {loadError && (
-          <p className="mt-4 text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-4 py-2.5">
-            {loadError}
-          </p>
-        )}
-
-        {/* Cuadrícula de lotes */}
+        {/* Grid uniforme de subastas */}
         {loading ? (
-          <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {Array.from({ length: 6 }).map((_, idx) => (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {[1, 2, 3, 4, 5, 6].map((idx) => (
               <div
                 key={idx}
-                className="rounded-xl bg-white border border-[#E4E6E8] overflow-hidden animate-pulse"
-              >
-                <div className="aspect-[4/3] bg-[#ECEEEB]" />
-                <div className="p-5 space-y-3">
-                  <div className="h-3 w-2/3 bg-[#ECEEEB] rounded" />
-                  <div className="h-5 w-4/5 bg-[#ECEEEB] rounded" />
-                  <div className="h-4 w-1/2 bg-[#ECEEEB] rounded" />
-                </div>
-              </div>
+                className="h-96 rounded-xl bg-white border border-[#DCE3EC] animate-pulse"
+              />
             ))}
           </div>
-        ) : filteredAuctions.length === 0 ? (
-          <div className="mt-10 rounded-xl bg-white border border-[#E4E6E8] p-12 text-center">
-            <h3 className="font-display text-xl font-semibold text-[#111315]">
-              {originFilter === 'real'
-                ? 'Todavía no hay anuncios reales publicados en directo'
-                : 'No hay subastas que coincidan con tu búsqueda'}
-            </h3>
-            <p className="mt-2 text-sm text-[#555D66]">
-              {originFilter === 'real'
-                ? 'Publica el primer vehículo real o aprueba anuncios pendientes desde el panel de administración.'
-                : 'Prueba a cambiar la categoría, el origen o el estado para ver otros vehículos.'}
+        ) : filteredCatalog.length === 0 ? (
+          <div className="rounded-xl bg-white border border-[#DCE3EC] p-12 text-center space-y-3">
+            <p className="text-base font-semibold text-[#0F1E36]">
+              No hay vehículos que coincidan con esos filtros
             </p>
-            <div className="mt-5 flex items-center justify-center gap-3">
-              {originFilter === 'real' && (
-                <Link
-                  to="/publicar"
-                  className="rounded-lg bg-[#B91C1C] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#991B1B] transition-colors"
-                >
-                  Publicar primer vehículo
-                </Link>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedCategory('all');
-                  setStatusFilter('all');
-                  setOriginFilter('all');
-                  setSearchTerm('');
-                }}
-                className="rounded-lg bg-[#111315] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#272B30] transition-colors"
-              >
-                Ver todo el catálogo
-              </button>
-            </div>
+            <p className="text-sm text-[#64748B]">
+              Prueba a limpiar el buscador o seleccionar otra categoría de vehículo.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setCategory('all');
+                setItvFilter('all');
+                setMechanicalFilter('all');
+                setSearchQuery('');
+              }}
+              className="mt-2 inline-flex items-center justify-center rounded-lg bg-[#0F1E36] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1A2F50] min-h-[40px]"
+            >
+              Restablecer filtros
+            </button>
           </div>
         ) : (
-          <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {filteredAuctions.map((auction) => (
-              <AuctionCard key={auction.id} auction={auction} />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {filteredCatalog.map((auction) => (
+              <AuctionCard key={auction.id} auction={auction} nowMs={nowMs} />
             ))}
           </div>
         )}
-      </section>
-
-      {/* Sección 3: Cómo funciona */}
-      <section className="mt-20 pt-14 border-t border-[#E4E6E8]">
-        <div className="max-w-2xl">
-          <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#111315]">
-            Subastas directas diseñadas para entusiastas y vendedores particulares
-          </h2>
-          <p className="mt-2 text-sm sm:text-[15px] text-[#555D66] leading-relaxed">
-            Cada anuncio dispone de su propia URL individual para compartir directamente en
-            WhatsApp, Instagram o Facebook y atraer pujadores desde tu propia audiencia.
-          </p>
-        </div>
-
-        <div className="mt-10 grid grid-cols-1 md:grid-cols-3 gap-8">
-          <div>
-            <h3 className="text-base font-semibold text-[#111315]">
-              01. Publica y fija tus condiciones
-            </h3>
-            <p className="mt-2 text-sm text-[#555D66] leading-relaxed">
-              Sube fotografías nítidas, detalla el historial de mantenimiento y elige entre venta
-              sin reserva o con precio de reserva estrictamente confidencial.
-            </p>
-          </div>
-
-          <div>
-            <h3 className="text-base font-semibold text-[#111315]">
-              02. Pujas atómicas en tiempo real
-            </h3>
-            <p className="mt-2 text-sm text-[#555D66] leading-relaxed">
-              Todas las pujas se validan en el servidor con registro inmutable y extensión
-              automática anti-sniping de 2 minutos en los instantes finales.
-            </p>
-          </div>
-
-          <div>
-            <h3 className="text-base font-semibold text-[#111315]">
-              03. Control y transparencia total
-            </h3>
-            <p className="mt-2 text-sm text-[#555D66] leading-relaxed">
-              Revisión previa de anuncios, historial de actividad auditable y cero comisiones
-              durante todo el lanzamiento de la plataforma.
-            </p>
-          </div>
-        </div>
       </section>
     </main>
   );

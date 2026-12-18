@@ -9,6 +9,7 @@ export type VehicleCategory =
   | 'moto';
 
 export type AuctionStatus =
+  | 'draft'
   | 'pending_review'
   | 'active'
   | 'ended_sold'
@@ -16,13 +17,31 @@ export type AuctionStatus =
   | 'rejected'
   | 'cancelled';
 
+export type ItvStatus = 'en_vigor' | 'caducada' | 'sin_itv' | 'desconocido';
+
+export type MechanicalStatus =
+  | 'funciona_correctamente'
+  | 'averiado'
+  | 'funciona_con_averias'
+  | 'desconocido';
+
+export type EngineStartStatus = 'arranca' | 'no_arranca' | 'no_comprobado';
+
+export type DrivableStatus = 'se_desplaza' | 'no_se_desplaza' | 'no_comprobado';
+
+export type PickupCondition = 'comprador' | 'entrega_vendedor' | 'acordar';
+
 export type AccountStatus = 'active' | 'suspended';
 export type AccountType = 'standard' | 'pro';
+
+export const SELLER_DECLARATION_TEXT =
+  'Confirmo que la información facilitada sobre el estado mecánico, ITV, funcionamiento y condiciones de recogida del vehículo es veraz y corresponde al vehículo anunciado';
 
 // Constantes sincronizadas palabra por palabra con firebase-blueprint.json y firestore.rules
 export const VALIDATION_LIMITS = {
   ID_PATTERN: /^[a-zA-Z0-9_-]+$/,
   SLUG_PATTERN: /^[a-z0-9-]+$/,
+  YOUTUBE_ID_PATTERN: /^[a-zA-Z0-9_-]{11}$/,
   DISPLAY_NAME_MIN: 2,
   DISPLAY_NAME_MAX: 80,
   EMAIL_MAX: 160,
@@ -37,6 +56,7 @@ export const VALIDATION_LIMITS = {
   MODEL_MAX: 60,
   DESCRIPTION_MIN: 20,
   DESCRIPTION_MAX: 4000,
+  CONDITION_NOTES_MAX: 2000,
   HIGHLIGHTS_MAX_COUNT: 12,
   HIGHLIGHT_MAX_LEN: 160,
   GALLERY_MAX_COUNT: 12,
@@ -68,6 +88,7 @@ export interface UserAccount {
   accountType: AccountType;
   status: AccountStatus;
   suspendedReason?: string;
+  lastAdminAuditLogId?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -86,6 +107,7 @@ export interface AdminRecord {
   uid: string;
   email: string;
   grantedBy: string;
+  auditLogId?: string;
   createdAt: Timestamp | null;
 }
 
@@ -108,6 +130,21 @@ export interface Auction {
   highlights: string[];
   coverImage: string;
   galleryImages: string[];
+  youtubeVideoId?: string;
+  // Estado y condiciones estructuradas del vehículo
+  itvStatus: ItvStatus;
+  mechanicalStatus: MechanicalStatus;
+  engineStartStatus: EngineStartStatus;
+  drivableStatus: DrivableStatus;
+  pickupCondition: PickupCondition;
+  conditionNotes?: string;
+  // Declaración veraz obligatoria del vendedor (congelada al enviar a revisión)
+  sellerDeclarationAccepted: boolean;
+  sellerDeclarationUserId?: string;
+  sellerDeclarationAt?: Timestamp | Date | null;
+  // Control de versiones para historial de subastas rechazadas y reenviadas
+  version: number;
+  previousVersionId?: string;
   sellerId: string;
   sellerName: string;
   startingPrice: number;
@@ -129,6 +166,48 @@ export interface Auction {
   updatedAt: Timestamp | Date | null;
   /** Solo en memoria cuando el catálogo muestra lotes locales de muestra antes del primer seed */
   isShowcasePreview?: boolean;
+}
+
+/**
+ * Instantánea pública e inmutable creada atómicamente al aprobar una subasta.
+ * Permite verificar qué información, estado mecánico, ITV, vídeo y fotografías se aprobaron.
+ */
+export interface AuctionApprovedSnapshot {
+  auctionId: string;
+  version: number;
+  previousVersionId: string;
+  title: string;
+  make: string;
+  model: string;
+  year: number;
+  mileageKm: number;
+  category: VehicleCategory;
+  fuel: string;
+  transmission: string;
+  powerHp: number;
+  exteriorColor: string;
+  location: string;
+  province: string;
+  description: string;
+  highlights: string[];
+  coverImage: string;
+  galleryImages: string[];
+  youtubeVideoId: string;
+  itvStatus: ItvStatus;
+  mechanicalStatus: MechanicalStatus;
+  engineStartStatus: EngineStartStatus;
+  drivableStatus: DrivableStatus;
+  pickupCondition: PickupCondition;
+  conditionNotes: string;
+  startingPrice: number;
+  minIncrement: number;
+  hasReserve: boolean;
+  sellerId: string;
+  sellerDeclarationAccepted: boolean;
+  sellerDeclarationUserId: string;
+  approvedBy: string;
+  approvedByName: string;
+  approvedAt: Timestamp | Date | null;
 }
 
 export interface AuctionPrivateDetails {
@@ -205,6 +284,7 @@ export interface PlatformSettings {
   featuredListingsEnabled: boolean;
   promotedListingsEnabled: boolean;
   proAccountsEnabled: boolean;
+  lastAuditLogId?: string;
   updatedAt: Timestamp | null;
   updatedBy: string;
 }

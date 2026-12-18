@@ -280,3 +280,54 @@ export async function resolveMediaUrl(src: string): Promise<string> {
     return '';
   }
 }
+
+/**
+ * Clona una foto almacenada en /auctionMedia para vincularla a una nueva versión de anuncio
+ * (por ejemplo, al crear la v2 de una subasta rechazada), preservando el aislamiento de privacidad
+ * de la versión anterior y asegurando visibilidad pública cuando la nueva versión sea aprobada.
+ */
+export async function cloneMediaPhotoForNewAuction(
+  srcUrl: string,
+  ownerId: string,
+  newAuctionId: string
+): Promise<UploadedVehiclePhoto> {
+  if (!srcUrl.startsWith('media://')) {
+    return {
+      url: srcUrl,
+      auctionId: newAuctionId,
+      provider: getActiveMediaProvider(),
+    };
+  }
+
+  const dataUrl = await resolveMediaUrl(srcUrl);
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+    throw new Error('No se pudo recuperar una fotografía original del anuncio anterior.');
+  }
+
+  const mimeMatch = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,/);
+  const mimeType = (mimeMatch?.[1] || 'image/jpeg') as 'image/jpeg' | 'image/png' | 'image/webp';
+  const mediaId = generateSafeId('img');
+  const path = `auctionMedia/${mediaId}`;
+
+  try {
+    await setDoc(doc(db, 'auctionMedia', mediaId), {
+      id: mediaId,
+      ownerId,
+      auctionId: newAuctionId,
+      dataUrl,
+      mimeType,
+      createdAt: serverTimestamp(),
+    });
+    const refUrl = `media://${mediaId}`;
+    mediaCache.set(refUrl, dataUrl);
+    return {
+      url: refUrl,
+      mediaId,
+      auctionId: newAuctionId,
+      provider: 'firestore_free',
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+

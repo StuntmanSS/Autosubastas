@@ -1,17 +1,37 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Eye, Lock, Shield } from 'lucide-react';
+import {
+  CheckCircle2,
+  Eye,
+  FileCheck2,
+  Lock,
+  Shield,
+  ShieldCheck,
+  Video,
+} from 'lucide-react';
+import { VehicleConditionCompactLabels } from '../components/VehicleConditionBadges';
 import { useAuth } from '../context/AuthContext';
 import { FIREBASE_RUNTIME_CONFIG } from '../lib/firebase';
 import { getActiveMediaProvider } from '../services/mediaService';
 import {
+  DRIVABLE_STATUS_LABELS,
+  ENGINE_START_LABELS,
+  ITV_STATUS_LABELS,
+  MECHANICAL_STATUS_LABELS,
+  PICKUP_CONDITION_LABELS,
   formatCurrencyEur,
   formatDateTimeEs,
   getEffectiveStatusLabel,
+  resolveDrivableStatus,
+  resolveEngineStartStatus,
+  resolveItvStatus,
+  resolveMechanicalStatus,
+  resolvePickupCondition,
   toDate,
 } from '../lib/format';
 import {
   finalizeExpiredAuction,
+  getAuctionApprovedSnapshot,
   getAuctionPrivateDetails,
   grantAdminRole,
   loadAdminDashboardData,
@@ -27,25 +47,39 @@ import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   VALIDATION_LIMITS,
   type Auction,
+  type AuctionApprovedSnapshot,
   type AuctionPrivateDetails,
   type PlatformSettings,
 } from '../types/models';
 
-type AdminTab = 'auctions' | 'users' | 'settings' | 'audit';
+type AdminTab =
+  | 'pending'
+  | 'active'
+  | 'closed'
+  | 'users'
+  | 'moderation'
+  | 'settings'
+  | 'audit';
 
 export const AdminPage: React.FC = () => {
   const { authReady, firebaseUser, userAccount, isAdmin, isOwnerAdmin, refreshSettings } =
     useAuth();
-  const [tab, setTab] = useState<AdminTab>('auctions');
+  const [tab, setTab] = useState<AdminTab>('pending');
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const [auctionFilter, setAuctionFilter] = useState<'all' | 'pending_review' | 'active'>('all');
   const [privateMap, setPrivateMap] = useState<Record<string, AuctionPrivateDetails | null>>({});
+  const [snapshotMap, setSnapshotMap] = useState<Record<string, AuctionApprovedSnapshot | null>>(
+    {}
+  );
+  const [snapshotLoaded, setSnapshotLoaded] = useState<Record<string, boolean>>({});
   const [reasonInputs, setReasonInputs] = useState<Record<string, string>>({});
-  const [settingsDraft, setSettingsDraft] = useState<Omit<PlatformSettings, 'updatedAt' | 'updatedBy'> | null>(null);
+  const [settingsDraft, setSettingsDraft] = useState<Omit<
+    PlatformSettings,
+    'updatedAt' | 'updatedBy' | 'lastAuditLogId'
+  > | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -80,7 +114,7 @@ export const AdminPage: React.FC = () => {
   if (!authReady) {
     return (
       <main className="mx-auto max-w-[1280px] px-4 py-12">
-        <div className="h-48 rounded-xl bg-white border border-[#E4E6E8] animate-pulse" />
+        <div className="h-48 rounded-xl bg-white border border-[#DCE3EC] animate-pulse" />
       </main>
     );
   }
@@ -88,17 +122,18 @@ export const AdminPage: React.FC = () => {
   if (!firebaseUser || !isAdmin) {
     return (
       <main className="mx-auto max-w-xl px-4 py-16 text-center">
-        <div className="rounded-xl bg-white border border-[#E4E6E8] p-8">
-          <Shield className="mx-auto h-8 w-8 text-[#B91C1C]" aria-hidden="true" />
-          <h1 className="mt-3 font-display text-2xl font-semibold text-[#111315]">
+        <div className="rounded-xl bg-white border border-[#DCE3EC] p-8 shadow-sm">
+          <Shield className="mx-auto h-8 w-8 text-[#C2410C]" aria-hidden="true" />
+          <h1 className="mt-3 font-display text-2xl font-semibold text-[#0F1E36]">
             Acceso restringido a administración
           </h1>
-          <p className="mt-2 text-sm text-[#555D66]">
-            Solo las cuentas con rol de administrador verificado pueden acceder a este panel.
+          <p className="mt-2 text-sm text-[#475569]">
+            Solo las cuentas con rol de administrador verificado y activo pueden acceder a este
+            panel.
           </p>
           <Link
             to="/"
-            className="mt-6 inline-block rounded-lg bg-[#111315] px-5 py-2.5 text-sm font-medium text-white"
+            className="mt-6 inline-block rounded-lg bg-[#0F1E36] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1E293B]"
           >
             Volver al inicio
           </Link>
@@ -119,6 +154,17 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handleInspectSnapshot = async (auctionId: string) => {
+    setBusyId(`snap_${auctionId}`);
+    try {
+      const snap = await getAuctionApprovedSnapshot(auctionId);
+      setSnapshotMap((prev) => ({ ...prev, [auctionId]: snap }));
+      setSnapshotLoaded((prev) => ({ ...prev, [auctionId]: true }));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleModerate = async (auction: Auction, action: 'approve' | 'reject' | 'cancel') => {
     setFeedback(null);
     setBusyId(auction.id);
@@ -131,7 +177,13 @@ export const AdminPage: React.FC = () => {
         adminUser: firebaseUser,
         adminName,
       });
-      setFeedback(`Acción "${action}" aplicada correctamente sobre "${auction.title}".`);
+      setFeedback(
+        action === 'approve'
+          ? `Subasta "${auction.title}" aprobada e instantánea inmutable creada.`
+          : action === 'reject'
+            ? `Subasta "${auction.title}" rechazada. El vendedor podrá presentar una nueva versión.`
+            : `Subasta "${auction.title}" cancelada con registro de auditoría.`
+      );
       await loadAll();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'No se pudo completar la moderación.');
@@ -169,7 +221,7 @@ export const AdminPage: React.FC = () => {
       await savePlatformSettings(settingsDraft, firebaseUser, adminName);
       await refreshSettings();
       await loadAll();
-      setFeedback('Configuración global guardada en Firestore.');
+      setFeedback('Configuración global guardada en Firestore con auditoría obligatoria.');
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'No se pudo guardar la configuración.');
     } finally {
@@ -184,7 +236,7 @@ export const AdminPage: React.FC = () => {
       const count = await seedInitialShowcaseCatalog(firebaseUser, adminName);
       setFeedback(
         count > 0
-          ? `Se han publicado ${count} lotes iniciales en Firestore.`
+          ? `Se han publicado ${count} lotes iniciales en Firestore con sus instantáneas inmutables.`
           : 'Los lotes iniciales ya estaban publicados.'
       );
       await loadAll();
@@ -193,23 +245,79 @@ export const AdminPage: React.FC = () => {
     }
   };
 
-  const filteredAuctions = (data?.auctions || []).filter((a) =>
-    auctionFilter === 'all' ? true : a.status === auctionFilter
+  const allAuctions = data?.auctions || [];
+  const pendingAuctions = allAuctions.filter((a) => a.status === 'pending_review');
+  const activeAuctions = allAuctions.filter((a) => a.status === 'active');
+  const closedAuctions = allAuctions.filter(
+    (a) =>
+      a.status === 'ended_sold' ||
+      a.status === 'ended_no_sale' ||
+      a.status === 'rejected' ||
+      a.status === 'cancelled' ||
+      a.status === 'draft'
+  );
+  const approvedTrackAuctions = allAuctions.filter(
+    (a) =>
+      a.status === 'active' ||
+      a.status === 'ended_sold' ||
+      a.status === 'ended_no_sale' ||
+      a.status === 'cancelled'
   );
 
-  const pendingCount = (data?.auctions || []).filter((a) => a.status === 'pending_review').length;
-  const activeCount = (data?.auctions || []).filter((a) => a.status === 'active').length;
+  const renderPrivateBox = (lot: Auction) => {
+    const priv = privateMap[lot.id];
+    if (!priv) return null;
+    return (
+      <div className="rounded-lg bg-[#F4F6F9] border border-[#DCE3EC] p-4 text-xs grid grid-cols-1 sm:grid-cols-4 gap-3">
+        <div>
+          <span className="text-[#64748B] flex items-center gap-1">
+            <Lock className="h-3 w-3" aria-hidden="true" /> Reserva confidencial
+          </span>
+          <span className="mt-0.5 block font-mono font-semibold text-[#0F1E36]">
+            {priv.reservePrice > 0
+              ? `${formatCurrencyEur(priv.reservePrice)} (${
+                  lot.currentBid >= priv.reservePrice ? 'Alcanzada' : 'No alcanzada'
+                })`
+              : 'Sin reserva'}
+          </span>
+        </div>
+        <div>
+          <span className="text-[#64748B]">Bastidor (VIN)</span>
+          <span className="mt-0.5 block font-mono text-[#0F1E36]">{priv.vin || '—'}</span>
+        </div>
+        <div>
+          <span className="text-[#64748B]">Matrícula</span>
+          <span className="mt-0.5 block font-mono text-[#0F1E36]">
+            {priv.registrationPlate || '—'}
+          </span>
+        </div>
+        <div>
+          <span className="text-[#64748B]">Contacto vendedor</span>
+          <span className="mt-0.5 block text-[#0F1E36]">
+            {priv.sellerEmail} {priv.sellerPhone ? `· ${priv.sellerPhone}` : ''}
+          </span>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <main className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-8 sm:py-10">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      {/* Cabecera Navy administrativa */}
+      <div className="rounded-2xl bg-[#0F1E36] text-white p-6 sm:p-7 flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-3xl font-semibold text-[#111315]">
+          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+            <ShieldCheck className="h-4 w-4 text-[#EA580C]" aria-hidden="true" />
+            <span>
+              {isOwnerAdmin ? 'Administrador propietario' : 'Administrador delegado'}
+            </span>
+          </div>
+          <h1 className="mt-1 font-display text-2xl sm:text-3xl font-semibold text-white">
             Panel de administración
           </h1>
-          <p className="mt-1 text-sm text-[#555D66]">
-            Control integral de moderación, usuarios, precios de reserva, comisiones futuras y
-            auditoría.
+          <p className="mt-1.5 text-xs sm:text-sm text-[#CBD5E1]">
+            Moderación de vehículos, verificación de instantáneas inmutables, control de usuarios,
+            parámetros globales y auditoría obligatoria.
           </p>
         </div>
 
@@ -217,80 +325,99 @@ export const AdminPage: React.FC = () => {
           type="button"
           disabled={busyId === 'seed'}
           onClick={() => void handleSeedInitial()}
-          className="rounded-lg border border-[#D4D7DC] bg-white px-4 py-2.5 text-xs font-medium text-[#111315] hover:bg-[#F8F8F6] transition-colors self-start md:self-auto"
+          className="rounded-lg border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors self-start md:self-auto"
         >
           {busyId === 'seed' ? 'Creando lotes...' : 'Copiar ejemplos a Firestore (pruebas)'}
         </button>
       </div>
 
-      {/* Diagnóstico de infraestructura gratuita (solo visible en Administración) */}
-      <div className="mt-5 rounded-xl bg-white border border-[#E4E6E8] p-4 text-xs text-[#555D66] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      {/* Diagnóstico compacto de infraestructura Spark */}
+      <div className="mt-5 rounded-xl bg-white border border-[#DCE3EC] p-4 text-xs text-[#475569] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>
-            Proyecto Firebase:{' '}
-            <strong className="font-mono text-[#111315]">{FIREBASE_RUNTIME_CONFIG.projectId}</strong>
+            Proyecto:{' '}
+            <strong className="font-mono text-[#0F1E36]">{FIREBASE_RUNTIME_CONFIG.projectId}</strong>
           </span>
           <span>
-            Firestore (nivel gratuito):{' '}
-            <strong className="font-mono text-[#111315]">
+            Firestore:{' '}
+            <strong className="font-mono text-[#0F1E36]">
               {FIREBASE_RUNTIME_CONFIG.firestoreDatabaseId}
             </strong>
           </span>
           <span>
-            Almacenamiento de fotos:{' '}
-            <strong className="text-[#111315]">
+            Medios:{' '}
+            <strong className="text-[#0F1E36]">
               {getActiveMediaProvider() === 'cloudinary_free'
-                ? 'Cloudinary Free (CDN gratuito sin tarjeta)'
-                : 'Firestore gratuito comprimido (/auctionMedia)'}
+                ? 'Cloudinary Free (sin tarjeta)'
+                : 'Firestore gratuito (/auctionMedia)'}
             </strong>
           </span>
         </div>
-        <span className="font-medium text-[#166534] whitespace-nowrap">
-          0 € · Sin plan Blaze ni Gemini API
+        <span className="font-semibold text-[#166534] whitespace-nowrap">
+          Plan Spark 0 € · Sin Blaze ni servicios de pago
         </span>
       </div>
 
-      {/* Resumen numérico sobrio */}
-      <div className="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl bg-white border border-[#E4E6E8] p-5">
-          <span className="text-xs text-[#6B7280]">Pendientes de revisión</span>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#B91C1C]">
-            {pendingCount}
+      {/* Resumen numérico */}
+      <div className="mt-5 grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <button
+          type="button"
+          onClick={() => setTab('pending')}
+          className="text-left rounded-xl bg-white border border-[#DCE3EC] p-5 hover:border-[#0F1E36] transition-colors"
+        >
+          <span className="text-xs font-medium text-[#64748B]">Pendientes de revisión</span>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#C2410C]">
+            {pendingAuctions.length}
           </p>
-        </div>
-        <div className="rounded-xl bg-white border border-[#E4E6E8] p-5">
-          <span className="text-xs text-[#6B7280]">Subastas activas</span>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#111315]">
-            {activeCount}
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('active')}
+          className="text-left rounded-xl bg-white border border-[#DCE3EC] p-5 hover:border-[#0F1E36] transition-colors"
+        >
+          <span className="text-xs font-medium text-[#64748B]">Subastas activas</span>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0F1E36]">
+            {activeAuctions.length}
           </p>
-        </div>
-        <div className="rounded-xl bg-white border border-[#E4E6E8] p-5">
-          <span className="text-xs text-[#6B7280]">Usuarios registrados</span>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#111315]">
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('closed')}
+          className="text-left rounded-xl bg-white border border-[#DCE3EC] p-5 hover:border-[#0F1E36] transition-colors"
+        >
+          <span className="text-xs font-medium text-[#64748B]">Finalizadas y archivo</span>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0F1E36]">
+            {closedAuctions.length}
+          </p>
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('users')}
+          className="text-left rounded-xl bg-white border border-[#DCE3EC] p-5 hover:border-[#0F1E36] transition-colors"
+        >
+          <span className="text-xs font-medium text-[#64748B]">Usuarios registrados</span>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0F1E36]">
             {data?.users.length || 0}
           </p>
-        </div>
-        <div className="rounded-xl bg-white border border-[#E4E6E8] p-5">
-          <span className="text-xs text-[#6B7280]">Modelo económico</span>
-          <p className="mt-1 text-base font-semibold text-[#111315]">
-            {data?.settings.commissionsEnabled ? 'Comisiones activas' : 'Gratuito (0 €)'}
-          </p>
-        </div>
+        </button>
       </div>
 
       {feedback && (
-        <div className="mt-5 rounded-lg bg-[#111315] text-white px-4 py-3 text-xs font-medium">
+        <div className="mt-5 rounded-lg bg-[#0F1E36] text-white px-4 py-3 text-xs font-medium">
           {feedback}
         </div>
       )}
 
-      {/* Pestañas */}
-      <div className="mt-8 flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#E4E6E8]">
+      {/* Pestañas claramente separadas */}
+      <div className="mt-7 flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#DCE3EC]">
         {(
           [
-            { id: 'auctions', label: `Vehículos y subastas (${data?.auctions.length || 0})` },
-            { id: 'users', label: `Usuarios y roles (${data?.users.length || 0})` },
-            { id: 'settings', label: 'Reglas y comisiones' },
+            { id: 'pending', label: `Pendientes (${pendingAuctions.length})` },
+            { id: 'active', label: `Activas (${activeAuctions.length})` },
+            { id: 'closed', label: `Finalizadas (${closedAuctions.length})` },
+            { id: 'users', label: `Usuarios (${data?.users.length || 0})` },
+            { id: 'moderation', label: 'Instantáneas y moderación' },
+            { id: 'settings', label: 'Configuración' },
             { id: 'audit', label: `Auditoría (${data?.auditLogs.length || 0})` },
           ] as Array<{ id: AdminTab; label: string }>
         ).map((item) => (
@@ -298,10 +425,10 @@ export const AdminPage: React.FC = () => {
             key={item.id}
             type="button"
             onClick={() => setTab(item.id)}
-            className={`px-4 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 min-h-[38px] ${
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 min-h-[38px] transition-colors ${
               tab === item.id
-                ? 'bg-[#111315] text-white'
-                : 'text-[#555D66] hover:bg-[#ECEEEB] hover:text-[#111315]'
+                ? 'bg-[#0F1E36] text-white'
+                : 'text-[#475569] hover:bg-white hover:text-[#0F1E36]'
             }`}
           >
             {item.label}
@@ -310,251 +437,366 @@ export const AdminPage: React.FC = () => {
       </div>
 
       {loading ? (
-        <div className="mt-6 h-52 rounded-xl bg-white border border-[#E4E6E8] animate-pulse" />
+        <div className="mt-6 h-52 rounded-xl bg-white border border-[#DCE3EC] animate-pulse" />
       ) : (
         <div className="mt-6">
-          {/* TAB 1: SUBASTAS */}
-          {tab === 'auctions' && (
+          {/* 1. PENDIENTES DE REVISIÓN */}
+          {tab === 'pending' && (
             <section className="space-y-4">
-              <div className="flex items-center gap-2">
-                {(
-                  [
-                    { id: 'all', label: 'Todas' },
-                    { id: 'pending_review', label: `Pendientes (${pendingCount})` },
-                    { id: 'active', label: `En directo (${activeCount})` },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setAuctionFilter(f.id)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-medium ${
-                      auctionFilter === f.id
-                        ? 'bg-[#111315] text-white'
-                        : 'bg-white border border-[#E4E6E8] text-[#555D66]'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
+              <div className="rounded-xl bg-[#F8FAFC] border border-[#DCE3EC] p-4 text-xs text-[#334155]">
+                Los anuncios pendientes están <strong>congelados en Firestore</strong>: ni el
+                vendedor ni administración pueden modificar los datos del vehículo, estado mecánico,
+                ITV, reserva, vídeo ni fotografías. Al aprobar, se crea atómicamente la instantánea
+                inmutable de aprobación.
               </div>
 
-              <div className="rounded-xl bg-white border border-[#E4E6E8] divide-y divide-[#ECEEEB]">
-                {filteredAuctions.length === 0 ? (
-                  <div className="p-8 text-center text-sm text-[#555D66]">
-                    No hay vehículos en este estado.
+              <div className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
+                {pendingAuctions.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-[#475569]">
+                    No hay vehículos pendientes de revisión en este momento.
                   </div>
                 ) : (
-                  filteredAuctions.map((lot) => {
-                    const priv = privateMap[lot.id];
-                    const isExpiredActive =
-                      lot.status === 'active' && toDate(lot.endsAt).getTime() <= Date.now();
-                    return (
-                      <div key={lot.id} className="p-5 space-y-4">
-                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                          <div>
-                            <div className="flex items-center flex-wrap gap-2 text-xs text-[#555D66]">
-                              <span className="font-semibold text-[#111315]">
-                                {getEffectiveStatusLabel(lot)}
+                  pendingAuctions.map((lot) => (
+                    <div key={lot.id} className="p-5 space-y-4">
+                      <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                        <div className="space-y-2">
+                          <div className="flex items-center flex-wrap gap-2 text-xs text-[#475569]">
+                            <span className="rounded bg-[#FFFBEB] border border-[#FDE68A] px-2 py-0.5 font-semibold text-[#92400E]">
+                              Pendiente · Congelado
+                            </span>
+                            <span className="rounded bg-[#F4F6F9] border border-[#DCE3EC] px-2 py-0.5 font-mono font-semibold text-[#0F1E36]">
+                              v{lot.version || 1}
+                            </span>
+                            {lot.previousVersionId && (
+                              <span className="text-[11px] text-[#64748B]">
+                                Reenvío de {lot.previousVersionId}
                               </span>
-                              {lot.hasReserve && (
-                                <>
-                                  <span>·</span>
-                                  <span
-                                    className={
-                                      lot.reserveMet
-                                        ? 'font-medium text-[#166534]'
-                                        : 'text-[#6B7280]'
-                                    }
-                                  >
-                                    {lot.reserveMet ? 'Reserva alcanzada' : 'Reserva pendiente'}
-                                  </span>
-                                </>
-                              )}
-                              <span>·</span>
-                              <span>Vendedor: {lot.sellerName}</span>
-                              <span>·</span>
-                              <span>{lot.location}</span>
-                              <span>·</span>
-                              <span className="font-mono tabular-nums">
-                                Puja: {formatCurrencyEur(lot.currentBid || lot.startingPrice)} ({lot.bidCount})
-                              </span>
-                            </div>
-                            <Link
-                              to={`/subasta/${lot.slug}`}
-                              className="mt-1 block font-display text-lg font-semibold text-[#111315] hover:text-[#B91C1C]"
-                            >
-                              {lot.title}
-                            </Link>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handleInspectPrivate(lot.id)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315] hover:bg-[#F8F8F6]"
-                            >
-                              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Ver reserva y privados</span>
-                            </button>
-
-                            {lot.status === 'pending_review' && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={busyId === lot.id}
-                                  onClick={() => void handleModerate(lot, 'approve')}
-                                  className="rounded-lg bg-[#166534] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#14532D]"
-                                >
-                                  Aprobar y publicar
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={busyId === lot.id}
-                                  onClick={() => void handleModerate(lot, 'reject')}
-                                  className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-1.5 text-xs font-semibold text-[#991B1B]"
-                                >
-                                  Rechazar
-                                </button>
-                              </>
                             )}
-
-                            {lot.status === 'active' && (
-                              <>
-                                {!isExpiredActive && (
-                                  <button
-                                    type="button"
-                                    disabled={busyId === lot.id}
-                                    onClick={async () => {
-                                      setBusyId(lot.id);
-                                      setFeedback(null);
-                                      try {
-                                        await updateAuctionAdminFlags({
-                                          auctionId: lot.id,
-                                          featured: !lot.featured,
-                                        });
-                                        await loadAll();
-                                      } catch (err) {
-                                        setFeedback(
-                                          err instanceof Error
-                                            ? err.message
-                                            : 'No se pudo actualizar el estado destacado.'
-                                        );
-                                      } finally {
-                                        setBusyId(null);
-                                      }
-                                    }}
-                                    className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315]"
-                                  >
-                                    {lot.featured ? 'Quitar destacado' : 'Destacar'}
-                                  </button>
-                                )}
-                                {isExpiredActive && (
-                                  <button
-                                    type="button"
-                                    disabled={busyId === lot.id}
-                                    onClick={() => void handleFinalizeExpired(lot)}
-                                    className="rounded-lg bg-[#111315] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#272B30]"
-                                  >
-                                    Cerrar subasta vencida
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  disabled={busyId === lot.id}
-                                  onClick={() => void handleModerate(lot, 'cancel')}
-                                  className="rounded-lg bg-[#B91C1C] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#991B1B]"
-                                >
-                                  Cancelar subasta
-                                </button>
-                              </>
+                            {lot.youtubeVideoId && (
+                              <span className="inline-flex items-center gap-1 rounded bg-[#F4F6F9] border border-[#DCE3EC] px-2 py-0.5 text-[11px] font-medium text-[#0F1E36]">
+                                <Video className="h-3 w-3" aria-hidden="true" />
+                                YouTube: {lot.youtubeVideoId}
+                              </span>
                             )}
                           </div>
+
+                          <Link
+                            to={`/subasta/${lot.slug}`}
+                            className="block font-display text-lg font-semibold text-[#0F1E36] hover:text-[#C2410C]"
+                          >
+                            {lot.title}
+                          </Link>
+
+                          <p className="text-xs text-[#475569]">
+                            Vendedor: <strong>{lot.sellerName}</strong> · {lot.location} (
+                            {lot.province}) · Salida:{' '}
+                            <strong className="font-mono text-[#0F1E36]">
+                              {formatCurrencyEur(lot.startingPrice)}
+                            </strong>{' '}
+                            · {lot.galleryImages.length} fotos
+                          </p>
+
+                          <VehicleConditionCompactLabels
+                            itvStatus={lot.itvStatus}
+                            mechanicalStatus={lot.mechanicalStatus}
+                          />
+
+                          <p className="text-xs text-[#475569]">
+                            Arranque:{' '}
+                            <strong>
+                              {ENGINE_START_LABELS[resolveEngineStartStatus(lot.engineStartStatus)]}
+                            </strong>{' '}
+                            · Desplazamiento:{' '}
+                            <strong>
+                              {DRIVABLE_STATUS_LABELS[resolveDrivableStatus(lot.drivableStatus)]}
+                            </strong>{' '}
+                            · Recogida:{' '}
+                            <strong>
+                              {PICKUP_CONDITION_LABELS[resolvePickupCondition(lot.pickupCondition)]}
+                            </strong>
+                          </p>
+
+                          <p className="inline-flex items-center gap-1.5 text-xs text-[#166534]">
+                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              Declaración de veracidad aceptada por el vendedor
+                              {lot.sellerDeclarationAt
+                                ? ` (${formatDateTimeEs(lot.sellerDeclarationAt)})`
+                                : ''}
+                            </span>
+                          </p>
                         </div>
 
-                        {(lot.status === 'pending_review' || lot.status === 'active') && (
-                          <div className="max-w-xl">
-                            <input
-                              type="text"
-                              value={reasonInputs[lot.id] || ''}
-                              onChange={(e) =>
-                                setReasonInputs((prev) => ({
-                                  ...prev,
-                                  [lot.id]: e.target.value,
-                                }))
-                              }
-                              placeholder="Motivo obligatorio para rechazar o cancelar esta subasta..."
-                              className="w-full rounded-lg border border-[#E4E6E8] px-3 py-2 text-xs"
-                            />
-                          </div>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectPrivate(lot.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Ver reserva y privados</span>
+                          </button>
 
-                        {priv && (
-                          <div className="rounded-lg bg-[#F8F8F6] border border-[#E4E6E8] p-4 text-xs grid grid-cols-1 sm:grid-cols-4 gap-3">
-                            <div>
-                              <span className="text-[#6B7280] flex items-center gap-1">
-                                <Lock className="h-3 w-3" /> Reserva confidencial
-                              </span>
-                              <span className="mt-0.5 block font-mono font-semibold text-[#111315]">
-                                {priv.reservePrice > 0
-                                  ? `${formatCurrencyEur(priv.reservePrice)} (${
-                                      lot.currentBid >= priv.reservePrice
-                                        ? 'Alcanzada'
-                                        : 'No alcanzada'
-                                    })`
-                                  : 'Sin reserva'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#6B7280]">Bastidor (VIN)</span>
-                              <span className="mt-0.5 block font-mono text-[#111315]">
-                                {priv.vin || '—'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#6B7280]">Matrícula</span>
-                              <span className="mt-0.5 block font-mono text-[#111315]">
-                                {priv.registrationPlate || '—'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#6B7280]">Contacto vendedor</span>
-                              <span className="mt-0.5 block text-[#111315]">
-                                {priv.sellerEmail} {priv.sellerPhone ? `· ${priv.sellerPhone}` : ''}
-                              </span>
-                            </div>
-                          </div>
-                        )}
+                          <button
+                            type="button"
+                            disabled={busyId === lot.id}
+                            onClick={() => void handleModerate(lot, 'approve')}
+                            className="rounded-lg bg-[#166534] px-4 py-2 text-xs font-semibold text-white hover:bg-[#14532D] disabled:opacity-60"
+                          >
+                            Aprobar y publicar
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={busyId === lot.id}
+                            onClick={() => void handleModerate(lot, 'reject')}
+                            className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs font-semibold text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-60"
+                          >
+                            Rechazar
+                          </button>
+                        </div>
                       </div>
-                    );
-                  })
+
+                      <div className="max-w-xl">
+                        <input
+                          type="text"
+                          value={reasonInputs[lot.id] || ''}
+                          onChange={(e) =>
+                            setReasonInputs((prev) => ({ ...prev, [lot.id]: e.target.value }))
+                          }
+                          placeholder="Motivo obligatorio si rechazas este anuncio (mínimo 5 caracteres)..."
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#1E293B]"
+                        />
+                      </div>
+
+                      {renderPrivateBox(lot)}
+                    </div>
+                  ))
                 )}
               </div>
             </section>
           )}
 
-          {/* TAB 2: USUARIOS Y ADMINISTRADORES */}
+          {/* 2. SUBASTAS ACTIVAS */}
+          {tab === 'active' && (
+            <section className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
+              {activeAuctions.length === 0 ? (
+                <div className="p-10 text-center text-sm text-[#475569]">
+                  No hay subastas activas en este momento.
+                </div>
+              ) : (
+                activeAuctions.map((lot) => {
+                  const isExpiredActive = toDate(lot.endsAt).getTime() <= Date.now();
+                  return (
+                    <div key={lot.id} className="p-5 space-y-4">
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center flex-wrap gap-2 text-xs text-[#475569]">
+                            <span className="font-semibold text-[#166534]">
+                              {getEffectiveStatusLabel(lot)}
+                            </span>
+                            <span>·</span>
+                            <span className="font-mono text-[#0F1E36]">v{lot.version || 1}</span>
+                            {lot.hasReserve && (
+                              <>
+                                <span>·</span>
+                                <span
+                                  className={
+                                    lot.reserveMet
+                                      ? 'font-semibold text-[#166534]'
+                                      : 'text-[#64748B]'
+                                  }
+                                >
+                                  {lot.reserveMet ? 'Reserva alcanzada' : 'Reserva pendiente'}
+                                </span>
+                              </>
+                            )}
+                            <span>·</span>
+                            <span>Vendedor: {lot.sellerName}</span>
+                            <span>·</span>
+                            <span className="font-mono font-semibold tabular-nums text-[#0F1E36]">
+                              Puja: {formatCurrencyEur(lot.currentBid || lot.startingPrice)} (
+                              {lot.bidCount})
+                            </span>
+                          </div>
+
+                          <Link
+                            to={`/subasta/${lot.slug}`}
+                            className="block font-display text-lg font-semibold text-[#0F1E36] hover:text-[#C2410C]"
+                          >
+                            {lot.title}
+                          </Link>
+
+                          <VehicleConditionCompactLabels
+                            itvStatus={lot.itvStatus}
+                            mechanicalStatus={lot.mechanicalStatus}
+                            compact
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectPrivate(lot.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Privados</span>
+                          </button>
+
+                          {!isExpiredActive && (
+                            <button
+                              type="button"
+                              disabled={busyId === lot.id}
+                              onClick={async () => {
+                                setBusyId(lot.id);
+                                setFeedback(null);
+                                try {
+                                  await updateAuctionAdminFlags({
+                                    auctionId: lot.id,
+                                    featured: !lot.featured,
+                                  });
+                                  await loadAll();
+                                } catch (err) {
+                                  setFeedback(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'No se pudo actualizar el estado destacado.'
+                                  );
+                                } finally {
+                                  setBusyId(null);
+                                }
+                              }}
+                              className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
+                            >
+                              {lot.featured ? 'Quitar destacado' : 'Destacar'}
+                            </button>
+                          )}
+
+                          {isExpiredActive && (
+                            <button
+                              type="button"
+                              disabled={busyId === lot.id}
+                              onClick={() => void handleFinalizeExpired(lot)}
+                              className="rounded-lg bg-[#0F1E36] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E293B]"
+                            >
+                              Cerrar vencida
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={busyId === lot.id}
+                            onClick={() => void handleModerate(lot, 'cancel')}
+                            className="rounded-lg bg-[#C2410C] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#9A3412]"
+                          >
+                            Cancelar subasta
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="max-w-xl">
+                        <input
+                          type="text"
+                          value={reasonInputs[lot.id] || ''}
+                          onChange={(e) =>
+                            setReasonInputs((prev) => ({ ...prev, [lot.id]: e.target.value }))
+                          }
+                          placeholder="Motivo obligatorio para cancelar esta subasta..."
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#1E293B]"
+                        />
+                      </div>
+
+                      {renderPrivateBox(lot)}
+                    </div>
+                  );
+                })
+              )}
+            </section>
+          )}
+
+          {/* 3. FINALIZADAS, RECHAZADAS, CANCELADAS Y BORRADORES */}
+          {tab === 'closed' && (
+            <section className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
+              {closedAuctions.length === 0 ? (
+                <div className="p-10 text-center text-sm text-[#475569]">
+                  No hay subastas finalizadas ni archivadas todavía.
+                </div>
+              ) : (
+                closedAuctions.map((lot) => (
+                  <div key={lot.id} className="p-5 space-y-3">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[#475569]">
+                          <span className="font-semibold text-[#0F1E36]">
+                            {getEffectiveStatusLabel(lot)}
+                          </span>
+                          <span>·</span>
+                          <span className="font-mono">v{lot.version || 1}</span>
+                          <span>·</span>
+                          <span>Vendedor: {lot.sellerName}</span>
+                          <span>·</span>
+                          <span className="font-mono tabular-nums font-semibold text-[#0F1E36]">
+                            {formatCurrencyEur(lot.currentBid || lot.startingPrice)} ({lot.bidCount}{' '}
+                            pujas)
+                          </span>
+                        </div>
+                        <Link
+                          to={`/subasta/${lot.slug}`}
+                          className="block font-display text-base font-semibold text-[#0F1E36] hover:text-[#C2410C]"
+                        >
+                          {lot.title}
+                        </Link>
+                        {lot.cancelReason && (
+                          <p className="text-xs text-[#991B1B]">Motivo: {lot.cancelReason}</p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleInspectPrivate(lot.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#0F1E36]"
+                        >
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Privados</span>
+                        </button>
+                        <Link
+                          to={`/subasta/${lot.slug}`}
+                          className="rounded-lg border border-[#DCE3EC] px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
+                        >
+                          Ver ficha
+                        </Link>
+                      </div>
+                    </div>
+                    {renderPrivateBox(lot)}
+                  </div>
+                ))
+              )}
+            </section>
+          )}
+
+          {/* 4. USUARIOS Y ROLES */}
           {tab === 'users' && (
-            <section className="space-y-6">
-              <div className="rounded-xl bg-white border border-[#E4E6E8] p-5">
-                <h2 className="text-sm font-semibold text-[#111315]">
-                  Seguridad del rol de administrador
+            <section className="space-y-5">
+              <div className="rounded-xl bg-white border border-[#DCE3EC] p-5">
+                <h2 className="text-sm font-semibold text-[#0F1E36]">
+                  Jerarquía de administradores protegida en Firestore
                 </h2>
-                <p className="mt-1 text-xs text-[#555D66]">
+                <p className="mt-1 text-xs text-[#475569]">
                   Únicamente el administrador propietario verificado ({BOOTSTRAPPED_ADMIN_EMAIL})
-                  puede conceder o revocar permisos de administrador en Firestore. Los
-                  administradores delegados pueden moderar subastas y gestionar cuentas estándar,
-                  pero no elevar ni revocar administradores.
+                  puede conceder o revocar permisos de administrador. Si se suspende a un
+                  administrador delegado, pierde de inmediato todos sus privilegios en Firestore.
                 </p>
                 {!isOwnerAdmin && (
-                  <p className="mt-2 text-xs font-medium text-[#92400E]">
-                    Sesión iniciada como administrador delegado: los controles de concesión y
-                    revocación de administradores están reservados exclusivamente al propietario.
+                  <p className="mt-2 text-xs font-semibold text-[#92400E]">
+                    Sesión iniciada como administrador delegado: los controles de gestión de
+                    administradores están reservados exclusivamente al propietario.
                   </p>
                 )}
               </div>
 
-              <div className="rounded-xl bg-white border border-[#E4E6E8] divide-y divide-[#ECEEEB]">
+              <div className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
                 {(data?.users || []).map((u) => {
                   const isOwnerRow =
                     u.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
@@ -567,13 +809,20 @@ export const AdminPage: React.FC = () => {
                       className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
                     >
                       <div>
-                        <p className="text-sm font-semibold text-[#111315]">
+                        <p className="text-sm font-semibold text-[#0F1E36]">
                           {u.displayName}{' '}
-                          <span className="text-xs font-normal text-[#6B7280]">({u.email})</span>
+                          <span className="text-xs font-normal text-[#64748B]">({u.email})</span>
                         </p>
-                        <p className="text-xs text-[#555D66] mt-0.5">
-                          Estado: {u.status === 'active' ? 'Activo' : 'Suspendido'} · Cuenta:{' '}
-                          {u.accountType === 'pro' ? 'Profesional' : 'Estándar'} · Rol:{' '}
+                        <p className="text-xs text-[#475569] mt-0.5">
+                          Estado:{' '}
+                          <strong
+                            className={
+                              u.status === 'active' ? 'text-[#166534]' : 'text-[#991B1B]'
+                            }
+                          >
+                            {u.status === 'active' ? 'Activo' : 'Suspendido'}
+                          </strong>{' '}
+                          · Cuenta: {u.accountType === 'pro' ? 'Profesional' : 'Estándar'} · Rol:{' '}
                           {isOwnerRow
                             ? 'Administrador propietario'
                             : isOtherAdmin
@@ -582,7 +831,7 @@ export const AdminPage: React.FC = () => {
                         </p>
                       </div>
 
-                      {!isSelf && !isOwnerRow && (
+                      {!isSelf && !isOwnerRow && (isOwnerAdmin || !isOtherAdmin) && (
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
@@ -613,7 +862,7 @@ export const AdminPage: React.FC = () => {
                                 setBusyId(null);
                               }
                             }}
-                            className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
+                            className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
                               u.status === 'active'
                                 ? 'border border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
                                 : 'bg-[#166534] text-white'
@@ -649,7 +898,7 @@ export const AdminPage: React.FC = () => {
                                     setBusyId(null);
                                   }
                                 }}
-                                className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315]"
+                                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9]"
                               >
                                 Conceder admin
                               </button>
@@ -679,7 +928,7 @@ export const AdminPage: React.FC = () => {
                                     setBusyId(null);
                                   }
                                 }}
-                                className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#555D66]"
+                                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#475569] hover:bg-[#F4F6F9]"
                               >
                                 Revocar admin
                               </button>
@@ -693,255 +942,393 @@ export const AdminPage: React.FC = () => {
             </section>
           )}
 
-          {/* TAB 3: REGLAS GENERALES Y MODELO DE NEGOCIO FUTURO */}
-          {tab === 'settings' && settingsDraft && (
-            <form
-              onSubmit={(e) => void handleSaveSettings(e)}
-              className="grid grid-cols-1 lg:grid-cols-2 gap-6"
-            >
-              <div className="rounded-xl bg-white border border-[#E4E6E8] p-6 space-y-4">
-                <h2 className="font-display text-xl font-semibold text-[#111315]">
-                  Reglas generales de subasta
+          {/* 5. INSTANTÁNEAS INMUTABLES Y MODERACIÓN */}
+          {tab === 'moderation' && (
+            <section className="space-y-4">
+              <div className="rounded-xl bg-white border border-[#DCE3EC] p-5 space-y-1.5">
+                <h2 className="text-sm font-semibold text-[#0F1E36]">
+                  Verificación de instantáneas de aprobación inmutables
                 </h2>
-
-                <div>
-                  <label className="block text-xs font-medium text-[#111315] mb-1">
-                    Nombre visible de la plataforma
-                  </label>
-                  <input
-                    type="text"
-                    value={settingsDraft.platformName}
-                    onChange={(e) =>
-                      setSettingsDraft({ ...settingsDraft, platformName: e.target.value })
-                    }
-                    className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 text-sm"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#111315] mb-1">
-                      Duración por defecto (días)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={settingsDraft.defaultAuctionDurationDays}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          defaultAuctionDurationDays: Number(e.target.value),
-                        })
-                      }
-                      className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 font-mono text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#111315] mb-1">
-                      Incremento mínimo base (€)
-                    </label>
-                    <input
-                      type="number"
-                      min={50}
-                      max={10000}
-                      value={settingsDraft.minBidIncrementEur}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          minBidIncrementEur: Number(e.target.value),
-                        })
-                      }
-                      className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 font-mono text-sm"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#111315] mb-1">
-                      Ventana anti-sniping (seg)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={VALIDATION_LIMITS.ANTI_SNIPING_WINDOW_MAX}
-                      value={settingsDraft.antiSnipingWindowSeconds}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          antiSnipingWindowSeconds: Number(e.target.value),
-                        })
-                      }
-                      className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 font-mono text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#111315] mb-1">
-                      Extensión anti-sniping (seg)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={VALIDATION_LIMITS.ANTI_SNIPING_EXTENSION_MAX}
-                      value={settingsDraft.antiSnipingExtensionSeconds}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          antiSnipingExtensionSeconds: Number(e.target.value),
-                        })
-                      }
-                      className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 font-mono text-sm"
-                    />
-                  </div>
-                </div>
-
-                <label className="flex items-center gap-3 pt-2">
-                  <input
-                    type="checkbox"
-                    checked={settingsDraft.requireAdminApproval}
-                    onChange={(e) =>
-                      setSettingsDraft({
-                        ...settingsDraft,
-                        requireAdminApproval: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-[#B91C1C]"
-                  />
-                  <span className="text-sm text-[#111315]">
-                    Exigir aprobación manual antes de publicar anuncios
-                  </span>
-                </label>
-              </div>
-
-              <div className="rounded-xl bg-white border border-[#E4E6E8] p-6 space-y-4">
-                <h2 className="font-display text-xl font-semibold text-[#111315]">
-                  Módulos económicos futuros (desactivados inicialmente)
-                </h2>
-                <p className="text-xs text-[#555D66]">
-                  Arquitectura preparada para activar comisiones y servicios de pago sin rehacer
-                  la base de datos. Mantén estas casillas desmarcadas durante la fase gratuita.
+                <p className="text-xs text-[#475569] leading-relaxed">
+                  Cada subasta aprobada conserva un documento inmutable en{' '}
+                  <code className="font-mono text-[#0F1E36]">
+                    /auctions/{'{auctionId}'}/snapshots/approved
+                  </code>{' '}
+                  creado atómicamente durante la aprobación. Las reglas de Firestore impiden editar
+                  o borrar esa instantánea y bloquean cualquier alteración silenciosa del anuncio.
                 </p>
-
-                <label className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    checked={settingsDraft.commissionsEnabled}
-                    onChange={(e) =>
-                      setSettingsDraft({
-                        ...settingsDraft,
-                        commissionsEnabled: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-[#B91C1C]"
-                  />
-                  <span className="text-sm font-medium text-[#111315]">
-                    Activar comisiones por adjudicación
-                  </span>
-                </label>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#111315] mb-1">
-                      Comisión comprador ganador (€)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={5000}
-                      value={settingsDraft.buyerCommissionEur}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          buyerCommissionEur: Number(e.target.value),
-                        })
-                      }
-                      className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 font-mono text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#111315] mb-1">
-                      Comisión vendedor (€)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={5000}
-                      value={settingsDraft.sellerCommissionEur}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          sellerCommissionEur: Number(e.target.value),
-                        })
-                      }
-                      className="w-full rounded-lg border border-[#D4D7DC] px-3.5 py-2.5 font-mono text-sm"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-2.5 pt-2 border-t border-[#ECEEEB]">
-                  <label className="flex items-center gap-3">
-                    <input
-                      type="checkbox"
-                      checked={settingsDraft.featuredListingsEnabled}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          featuredListingsEnabled: e.target.checked,
-                        })
-                      }
-                      className="h-4 w-4 accent-[#B91C1C]"
-                    />
-                    <span className="text-sm text-[#111315]">Anuncios destacados de pago</span>
-                  </label>
-                  <label className="flex items-center gap-3">
-                    <input
-                      type="checkbox"
-                      checked={settingsDraft.promotedListingsEnabled}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          promotedListingsEnabled: e.target.checked,
-                        })
-                      }
-                      className="h-4 w-4 accent-[#B91C1C]"
-                    />
-                    <span className="text-sm text-[#111315]">Publicaciones promocionadas</span>
-                  </label>
-                  <label className="flex items-center gap-3">
-                    <input
-                      type="checkbox"
-                      checked={settingsDraft.proAccountsEnabled}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          proAccountsEnabled: e.target.checked,
-                        })
-                      }
-                      className="h-4 w-4 accent-[#B91C1C]"
-                    />
-                    <span className="text-sm text-[#111315]">Cuentas profesionales / compraventas</span>
-                  </label>
-                </div>
-
-                <div className="pt-3">
-                  <button
-                    type="submit"
-                    disabled={busyId === 'settings'}
-                    className="rounded-lg bg-[#111315] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#272B30] disabled:opacity-60"
-                  >
-                    {busyId === 'settings' ? 'Guardando...' : 'Guardar configuración'}
-                  </button>
-                </div>
               </div>
-            </form>
+
+              <div className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
+                {approvedTrackAuctions.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-[#475569]">
+                    Todavía no existen subastas aprobadas para inspeccionar instantáneas.
+                  </div>
+                ) : (
+                  approvedTrackAuctions.map((lot) => {
+                    const snap = snapshotMap[lot.id];
+                    const wasChecked = snapshotLoaded[lot.id];
+                    const intact =
+                      snap &&
+                      snap.title === lot.title &&
+                      snap.itvStatus === resolveItvStatus(lot.itvStatus) &&
+                      snap.mechanicalStatus === resolveMechanicalStatus(lot.mechanicalStatus) &&
+                      (snap.youtubeVideoId || '') === (lot.youtubeVideoId || '') &&
+                      snap.galleryImages.length === lot.galleryImages.length;
+
+                    return (
+                      <div key={lot.id} className="p-5 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div>
+                            <p className="font-semibold text-[#0F1E36]">
+                              {lot.title}{' '}
+                              <span className="font-mono text-xs text-[#64748B]">
+                                (v{lot.version || 1})
+                              </span>
+                            </p>
+                            <p className="text-xs text-[#64748B]">
+                              Estado actual: {getEffectiveStatusLabel(lot)} · ID: {lot.id}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busyId === `snap_${lot.id}`}
+                            onClick={() => void handleInspectSnapshot(lot.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] self-start sm:self-auto"
+                          >
+                            <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {busyId === `snap_${lot.id}`
+                                ? 'Consultando...'
+                                : 'Inspeccionar instantánea'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {wasChecked && !snap && (
+                          <p className="text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-3 py-2">
+                            Este lote fue publicado antes de activar las instantáneas de aprobación
+                            y no dispone de registro previo en{' '}
+                            <code className="font-mono">/snapshots/approved</code>.
+                          </p>
+                        )}
+
+                        {snap && (
+                          <div className="rounded-lg bg-[#F4F6F9] border border-[#DCE3EC] p-4 text-xs space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1.5 font-semibold ${
+                                  intact ? 'text-[#166534]' : 'text-[#991B1B]'
+                                }`}
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                {intact
+                                  ? 'Integridad verificada: la ficha activa coincide exactamente con la instantánea aprobada.'
+                                  : 'Diferencia detectada respecto a la instantánea.'}
+                              </span>
+                              <span className="font-mono text-[11px] text-[#64748B]">
+                                Aprobado por {snap.approvedByName} ·{' '}
+                                {formatDateTimeEs(snap.approvedAt)}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 border-t border-[#DCE3EC] text-[#334155]">
+                              <div>
+                                <span className="block text-[#64748B]">ITV aprobada</span>
+                                <strong>{ITV_STATUS_LABELS[snap.itvStatus]}</strong>
+                              </div>
+                              <div>
+                                <span className="block text-[#64748B]">Mecánica aprobada</span>
+                                <strong>{MECHANICAL_STATUS_LABELS[snap.mechanicalStatus]}</strong>
+                              </div>
+                              <div>
+                                <span className="block text-[#64748B]">Medios congelados</span>
+                                <strong>
+                                  {snap.galleryImages.length} fotos
+                                  {snap.youtubeVideoId ? ` · Vídeo ${snap.youtubeVideoId}` : ''}
+                                </strong>
+                              </div>
+                              <div>
+                                <span className="block text-[#64748B]">Declaración vendedor</span>
+                                <strong>
+                                  {snap.sellerDeclarationAccepted ? 'Aceptada y registrada' : 'No'}
+                                </strong>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
           )}
 
-          {/* TAB 4: AUDITORÍA */}
+          {/* 6. CONFIGURACIÓN GLOBAL (SOLO PROPIETARIO) */}
+          {tab === 'settings' && settingsDraft && (
+            <div className="space-y-4">
+              {!isOwnerAdmin && (
+                <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
+                  Solo el administrador propietario verificado ({BOOTSTRAPPED_ADMIN_EMAIL}) puede
+                  modificar la configuración global de la plataforma. Los administradores delegados
+                  pueden consultarla en modo de solo lectura.
+                </div>
+              )}
+              <form onSubmit={(e) => void handleSaveSettings(e)}>
+                <fieldset
+                  disabled={!isOwnerAdmin}
+                  className="grid grid-cols-1 lg:grid-cols-2 gap-6 disabled:opacity-75"
+                >
+                  <div className="rounded-xl bg-white border border-[#DCE3EC] p-6 space-y-4">
+                    <h2 className="font-display text-xl font-semibold text-[#0F1E36]">
+                      Reglas generales de subasta
+                    </h2>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                        Nombre visible de la plataforma
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsDraft.platformName}
+                        onChange={(e) =>
+                          setSettingsDraft({ ...settingsDraft, platformName: e.target.value })
+                        }
+                        className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 text-sm"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                          Duración por defecto (días)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={settingsDraft.defaultAuctionDurationDays}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              defaultAuctionDurationDays: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 font-mono text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                          Incremento mínimo base (€)
+                        </label>
+                        <input
+                          type="number"
+                          min={50}
+                          max={10000}
+                          value={settingsDraft.minBidIncrementEur}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              minBidIncrementEur: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 font-mono text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                          Ventana anti-sniping (seg)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={VALIDATION_LIMITS.ANTI_SNIPING_WINDOW_MAX}
+                          value={settingsDraft.antiSnipingWindowSeconds}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              antiSnipingWindowSeconds: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 font-mono text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                          Extensión anti-sniping (seg)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={VALIDATION_LIMITS.ANTI_SNIPING_EXTENSION_MAX}
+                          value={settingsDraft.antiSnipingExtensionSeconds}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              antiSnipingExtensionSeconds: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 font-mono text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-3 pt-2">
+                      <input
+                        type="checkbox"
+                        checked={settingsDraft.requireAdminApproval}
+                        onChange={(e) =>
+                          setSettingsDraft({
+                            ...settingsDraft,
+                            requireAdminApproval: e.target.checked,
+                          })
+                        }
+                        className="h-4 w-4 accent-[#C2410C]"
+                      />
+                      <span className="text-sm text-[#1E293B]">
+                        Exigir aprobación manual antes de publicar anuncios
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="rounded-xl bg-white border border-[#DCE3EC] p-6 space-y-4">
+                    <h2 className="font-display text-xl font-semibold text-[#0F1E36]">
+                      Módulos económicos futuros (desactivados)
+                    </h2>
+                    <p className="text-xs text-[#475569]">
+                      Arquitectura preparada para activar comisiones y servicios de pago sin rehacer
+                      la base de datos. Mantén estas casillas desmarcadas durante la fase gratuita.
+                    </p>
+
+                    <label className="flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        checked={settingsDraft.commissionsEnabled}
+                        onChange={(e) =>
+                          setSettingsDraft({
+                            ...settingsDraft,
+                            commissionsEnabled: e.target.checked,
+                          })
+                        }
+                        className="h-4 w-4 accent-[#C2410C]"
+                      />
+                      <span className="text-sm font-medium text-[#1E293B]">
+                        Activar comisiones por adjudicación
+                      </span>
+                    </label>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                          Comisión comprador ganador (€)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={5000}
+                          value={settingsDraft.buyerCommissionEur}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              buyerCommissionEur: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 font-mono text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#0F1E36] mb-1">
+                          Comisión vendedor (€)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={5000}
+                          value={settingsDraft.sellerCommissionEur}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              sellerCommissionEur: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 font-mono text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5 pt-2 border-t border-[#EDF1F7]">
+                      <label className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={settingsDraft.featuredListingsEnabled}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              featuredListingsEnabled: e.target.checked,
+                            })
+                          }
+                          className="h-4 w-4 accent-[#C2410C]"
+                        />
+                        <span className="text-sm text-[#1E293B]">Anuncios destacados de pago</span>
+                      </label>
+                      <label className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={settingsDraft.promotedListingsEnabled}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              promotedListingsEnabled: e.target.checked,
+                            })
+                          }
+                          className="h-4 w-4 accent-[#C2410C]"
+                        />
+                        <span className="text-sm text-[#1E293B]">Publicaciones promocionadas</span>
+                      </label>
+                      <label className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={settingsDraft.proAccountsEnabled}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              proAccountsEnabled: e.target.checked,
+                            })
+                          }
+                          className="h-4 w-4 accent-[#C2410C]"
+                        />
+                        <span className="text-sm text-[#1E293B]">
+                          Cuentas profesionales / compraventas
+                        </span>
+                      </label>
+                    </div>
+
+                    {isOwnerAdmin && (
+                      <div className="pt-3">
+                        <button
+                          type="submit"
+                          disabled={busyId === 'settings'}
+                          className="rounded-lg bg-[#0F1E36] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#1E293B] disabled:opacity-60 transition-colors"
+                        >
+                          {busyId === 'settings' ? 'Guardando...' : 'Guardar configuración'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </fieldset>
+              </form>
+            </div>
+          )}
+
+          {/* 7. AUDITORÍA */}
           {tab === 'audit' && (
-            <section className="rounded-xl bg-white border border-[#E4E6E8] divide-y divide-[#ECEEEB]">
+            <section className="rounded-xl bg-white border border-[#DCE3EC] divide-y divide-[#EDF1F7]">
               {(data?.auditLogs || []).length === 0 ? (
-                <div className="p-8 text-center text-sm text-[#555D66]">
+                <div className="p-10 text-center text-sm text-[#475569]">
                   No hay registros de auditoría todavía.
                 </div>
               ) : (
@@ -951,12 +1338,12 @@ export const AdminPage: React.FC = () => {
                     className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
                   >
                     <div>
-                      <span className="font-medium text-[#111315]">{log.summary}</span>
-                      <span className="block text-xs text-[#6B7280]">
+                      <span className="font-semibold text-[#0F1E36]">{log.summary}</span>
+                      <span className="block text-xs text-[#64748B]">
                         Actor: {log.actorName} ({log.actorRole}) · Acción: {log.action}
                       </span>
                     </div>
-                    <span className="font-mono text-xs tabular-nums text-[#6B7280] shrink-0">
+                    <span className="font-mono text-xs tabular-nums text-[#64748B] shrink-0">
                       {formatDateTimeEs(log.createdAt)}
                     </span>
                   </div>
