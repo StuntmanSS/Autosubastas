@@ -7,22 +7,29 @@ import {
   tryResolveFirebaseRuntimeSelection,
   type FirebaseEnvSource,
 } from './firebaseEnv';
+import { isLocalPreviewEnabled, LocalPreviewWriteBlockedError } from './previewMode';
 
-const resolution = tryResolveFirebaseRuntimeSelection(
-  import.meta.env as unknown as FirebaseEnvSource,
-  defaultProdFirebaseConfig
-);
+const localPreviewActive = isLocalPreviewEnabled();
+
+const resolution = localPreviewActive
+  ? null
+  : tryResolveFirebaseRuntimeSelection(
+      import.meta.env as unknown as FirebaseEnvSource,
+      defaultProdFirebaseConfig
+    );
 
 /**
  * Si el entorno de desarrollo carece de credenciales Firebase Spark de desarrollo
  * (o coincide con producción), Firebase NO se inicializa y se expone este error
  * para detener la aplicación de forma segura con un aviso claro en pantalla.
  */
-export const FIREBASE_INIT_ERROR: FirebaseEnvironmentConfigError | null = resolution.ok
-  ? null
-  : resolution.error;
+export const FIREBASE_INIT_ERROR: FirebaseEnvironmentConfigError | null =
+  resolution && !resolution.ok ? resolution.error : null;
 
-function createBlockedFirebaseProxy<T extends object>(error: FirebaseEnvironmentConfigError): T {
+/** Indica si realmente se ha inicializado una instancia del SDK Firebase. */
+export const FIREBASE_INITIALIZED = Boolean(!localPreviewActive && resolution && resolution.ok);
+
+function createBlockedFirebaseProxy<T extends object>(error: Error): T {
   return new Proxy({} as T, {
     get() {
       throw error;
@@ -35,8 +42,9 @@ function createBlockedFirebaseProxy<T extends object>(error: FirebaseEnvironment
 
 let dbInstance: Firestore;
 let authInstance: Auth;
+let googleProviderInstance: GoogleAuthProvider;
 
-if (resolution.ok) {
+if (!localPreviewActive && resolution && resolution.ok) {
   const { config } = resolution.runtime;
   const app = initializeApp(config);
 
@@ -47,34 +55,41 @@ if (resolution.ok) {
       ? getFirestore(app, config.firestoreDatabaseId)
       : getFirestore(app);
   authInstance = getAuth(app);
+  googleProviderInstance = new GoogleAuthProvider();
+  googleProviderInstance.setCustomParameters({
+    prompt: 'select_account',
+  });
 } else {
-  dbInstance = createBlockedFirebaseProxy<Firestore>(resolution.error);
-  authInstance = createBlockedFirebaseProxy<Auth>(resolution.error);
+  const blockError = localPreviewActive
+    ? new LocalPreviewWriteBlockedError('acceso directo al SDK de Firebase')
+    : resolution && !resolution.ok
+      ? resolution.error
+      : new FirebaseEnvironmentConfigError('Firebase no inicializado.');
+  dbInstance = createBlockedFirebaseProxy<Firestore>(blockError);
+  authInstance = createBlockedFirebaseProxy<Auth>(blockError);
+  googleProviderInstance = createBlockedFirebaseProxy<GoogleAuthProvider>(blockError);
 }
 
 export const db: Firestore = dbInstance;
 export const auth: Auth = authInstance;
+export const googleProvider: GoogleAuthProvider = googleProviderInstance;
 
-export const FIREBASE_RUNTIME_CONFIG = resolution.ok
-  ? ({
-      projectId: resolution.runtime.config.projectId,
-      firestoreDatabaseId: resolution.runtime.config.firestoreDatabaseId || '(default)',
-      environment: resolution.runtime.environment,
-      isDedicatedDevProject: resolution.runtime.isDedicatedDevProject,
-      blockedByConfigError: false,
-    } as const)
-  : ({
-      projectId: '',
-      firestoreDatabaseId: '',
-      environment: 'development',
-      isDedicatedDevProject: false,
-      blockedByConfigError: true,
-    } as const);
-
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({
-  prompt: 'select_account',
-});
+export const FIREBASE_RUNTIME_CONFIG =
+  !localPreviewActive && resolution && resolution.ok
+    ? ({
+        projectId: resolution.runtime.config.projectId,
+        firestoreDatabaseId: resolution.runtime.config.firestoreDatabaseId || '(default)',
+        environment: resolution.runtime.environment,
+        isDedicatedDevProject: resolution.runtime.isDedicatedDevProject,
+        blockedByConfigError: false,
+      } as const)
+    : ({
+        projectId: '',
+        firestoreDatabaseId: '',
+        environment: 'development',
+        isDedicatedDevProject: false,
+        blockedByConfigError: !localPreviewActive,
+      } as const);
 
 export enum OperationType {
   CREATE = 'create',
@@ -107,7 +122,7 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
-  const currentUser = FIREBASE_INIT_ERROR ? null : auth.currentUser;
+  const currentUser = FIREBASE_INITIALIZED ? auth.currentUser : null;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -130,7 +145,7 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<void> {
-  if (FIREBASE_INIT_ERROR) return;
+  if (!FIREBASE_INITIALIZED) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -140,6 +155,6 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-if (!FIREBASE_INIT_ERROR) {
+if (FIREBASE_INITIALIZED) {
   void testConnection();
 }

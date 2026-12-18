@@ -32,7 +32,15 @@ import {
 type AccountTab = 'bids' | 'watchlist' | 'listings' | 'notifications' | 'activity' | 'profile';
 
 export const AccountPage: React.FC = () => {
-  const { authReady, firebaseUser, userAccount, isAdmin, openAuthModal, refreshAccount } = useAuth();
+  const {
+    authReady,
+    firebaseUser,
+    userAccount,
+    isAdmin,
+    isLocalPreview,
+    openAuthModal,
+    refreshAccount,
+  } = useAuth();
   const [activeTab, setActiveTab] = useState<AccountTab>('bids');
   const [data, setData] = useState<UserDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,6 +51,7 @@ export const AccountPage: React.FC = () => {
   const [province, setProvince] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const fetchDashboard = useCallback(async () => {
     if (!firebaseUser) return;
@@ -104,6 +113,12 @@ export const AccountPage: React.FC = () => {
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLocalPreview) {
+      setProfileMsg(
+        'Modo previsualización local (solo lectura): los cambios de perfil están deshabilitados y no se envían a Firebase.'
+      );
+      return;
+    }
     setSavingProfile(true);
     setProfileMsg(null);
     try {
@@ -142,6 +157,20 @@ export const AccountPage: React.FC = () => {
           Publicar vehículo
         </Link>
       </div>
+
+      {isLocalPreview && (
+        <div className="mt-4 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 text-xs text-[#92400E]">
+          <strong>Vista ficticia de solo lectura:</strong> estás explorando una cuenta local de
+          demostración. Puedes recorrer pujas, seguimiento, borradores, notificaciones, historial y
+          perfil sin conexión a Firebase.
+        </div>
+      )}
+
+      {actionNotice && (
+        <div className="mt-4 rounded-lg bg-[#0F1E36] text-white px-4 py-3 text-xs font-medium">
+          {actionNotice}
+        </div>
+      )}
 
       {/* Pestañas de navegación */}
       <div className="mt-7 flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#DCE3EC]">
@@ -265,17 +294,31 @@ export const AccountPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      await toggleWatchlist(
-                        firebaseUser.uid,
-                        {
-                          id: item.auctionId,
-                          slug: item.auctionSlug,
-                          title: item.auctionTitle,
-                          coverImage: item.coverImage,
-                        } as never,
-                        true
-                      );
-                      await fetchDashboard();
+                      if (isLocalPreview) {
+                        setActionNotice(
+                          'Modo previsualización local (solo lectura): no se puede modificar la lista de seguimiento.'
+                        );
+                        return;
+                      }
+                      try {
+                        await toggleWatchlist(
+                          firebaseUser.uid,
+                          {
+                            id: item.auctionId,
+                            slug: item.auctionSlug,
+                            title: item.auctionTitle,
+                            coverImage: item.coverImage,
+                          } as never,
+                          true
+                        );
+                        await fetchDashboard();
+                      } catch (err) {
+                        setActionNotice(
+                          err instanceof Error
+                            ? err.message
+                            : 'No se pudo actualizar la lista de seguimiento.'
+                        );
+                      }
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE3EC] px-3 py-1.5 text-xs font-medium text-[#475569] hover:border-[#FECACA] hover:text-[#991B1B] transition-colors shrink-0"
                   >
@@ -458,8 +501,22 @@ export const AccountPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={async () => {
-                        await markNotificationAsRead(firebaseUser.uid, ntf.id);
-                        await fetchDashboard();
+                        if (isLocalPreview) {
+                          setActionNotice(
+                            'Modo previsualización local (solo lectura): las notificaciones ficticias no modifican datos.'
+                          );
+                          return;
+                        }
+                        try {
+                          await markNotificationAsRead(firebaseUser.uid, ntf.id);
+                          await fetchDashboard();
+                        } catch (err) {
+                          setActionNotice(
+                            err instanceof Error
+                              ? err.message
+                              : 'No se pudo marcar la notificación.'
+                          );
+                        }
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-[#DCE3EC] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F1E36] hover:bg-[#F4F6F9] shrink-0"
                     >

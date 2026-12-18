@@ -5,7 +5,8 @@ import { useAuth } from '../context/AuthContext';
 import { PWAInstallButton } from './PWAComponents';
 
 export const Header: React.FC = () => {
-  const { firebaseUser, userAccount, isAdmin, isOwnerAdmin, openAuthModal, logout } = useAuth();
+  const { firebaseUser, userAccount, isAdmin, isOwnerAdmin, isLocalPreview, openAuthModal, logout } =
+    useAuth();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -105,11 +106,15 @@ export const Header: React.FC = () => {
                     </p>
                     <p className="text-xs text-[#64748B] truncate">{firebaseUser.email}</p>
                     <p className="mt-1 text-[11px] font-semibold text-[#C2410C]">
-                      {isOwnerAdmin
-                        ? 'Administrador propietario'
-                        : isAdmin
-                          ? 'Administrador delegado'
-                          : 'Usuario verificado'}
+                      {isLocalPreview
+                        ? isAdmin
+                          ? 'Administrador demo (solo lectura)'
+                          : 'Usuario demo (solo lectura)'
+                        : isOwnerAdmin
+                          ? 'Administrador propietario'
+                          : isAdmin
+                            ? 'Administrador delegado'
+                            : 'Usuario verificado'}
                     </p>
                   </div>
 

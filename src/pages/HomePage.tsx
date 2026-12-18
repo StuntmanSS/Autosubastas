@@ -4,7 +4,6 @@ import { ArrowRight, Clock, MapPin, Search, SlidersHorizontal } from 'lucide-rea
 import { AuctionCard } from '../components/AuctionCard';
 import { VehicleConditionCompactLabels } from '../components/VehicleConditionBadges';
 import { VehicleImage } from '../components/VehicleImage';
-import { SHOWCASE_AUCTIONS } from '../data/showcaseCatalog';
 import {
   CATEGORY_LABELS,
   ITV_STATUS_LABELS,
@@ -35,7 +34,8 @@ const ALL_CATEGORIES: Array<{ value: 'all' | VehicleCategory; label: string }> =
 
 export const HomePage: React.FC = () => {
   const [auctions, setAuctions] = useState<Auction[]>([]);
-  const [usingPreviewFallback, setUsingPreviewFallback] = useState(false);
+  const [usingDevDemoCollection, setUsingDevDemoCollection] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const isDevDemoAllowed = isDemoCatalogEnvironmentEnabled();
 
@@ -48,44 +48,26 @@ export const HomePage: React.FC = () => {
 
   const loadCatalog = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const live = await listPublicAuctions(36);
       if (live.length > 0) {
         setAuctions(live);
-        setUsingPreviewFallback(false);
+        setUsingDevDemoCollection(false);
       } else if (isDevDemoAllowed) {
         const devDemos = await listDevDemoAuctions(24);
-        if (devDemos.length > 0) {
-          setAuctions(devDemos);
-        } else {
-          setAuctions(
-            SHOWCASE_AUCTIONS.map((s) => ({
-              ...s.auction,
-              isShowcasePreview: true,
-              isDemo: true,
-            }))
-          );
-        }
-        setUsingPreviewFallback(true);
+        setAuctions(devDemos);
+        setUsingDevDemoCollection(devDemos.length > 0);
       } else {
         setAuctions([]);
-        setUsingPreviewFallback(false);
+        setUsingDevDemoCollection(false);
       }
     } catch (err) {
       console.error('Error cargando catálogo:', err);
-      if (isDevDemoAllowed) {
-        setAuctions(
-          SHOWCASE_AUCTIONS.map((s) => ({
-            ...s.auction,
-            isShowcasePreview: true,
-            isDemo: true,
-          }))
-        );
-        setUsingPreviewFallback(true);
-      } else {
-        setAuctions([]);
-        setUsingPreviewFallback(false);
-      }
+      // Nunca sustituir silenciosamente un fallo de consulta real por datos ficticios
+      setAuctions([]);
+      setUsingDevDemoCollection(false);
+      setLoadError('No se pudo cargar el catálogo en este momento. Inténtalo de nuevo.');
     } finally {
       setLoading(false);
     }
@@ -102,7 +84,33 @@ export const HomePage: React.FC = () => {
 
   const activeAuctions = useMemo(
     () =>
-      auctions.filter((a) => a.status === 'active' && toDate(a.endsAt).getTime() > nowMs),
+      auctions.filter(
+        (a) =>
+          a.status === 'active' &&
+          toDate(a.startsAt).getTime() <= nowMs &&
+          toDate(a.endsAt).getTime() > nowMs
+      ),
+    [auctions, nowMs]
+  );
+
+  const upcomingAuctions = useMemo(
+    () =>
+      auctions
+        .filter((a) => a.status === 'active' && toDate(a.startsAt).getTime() > nowMs)
+        .sort((a, b) => toDate(a.startsAt).getTime() - toDate(b.startsAt).getTime()),
+    [auctions, nowMs]
+  );
+
+  const endedAuctions = useMemo(
+    () =>
+      auctions
+        .filter(
+          (a) =>
+            a.status === 'ended_sold' ||
+            a.status === 'ended_no_sale' ||
+            (a.status === 'active' && toDate(a.endsAt).getTime() <= nowMs)
+        )
+        .sort((a, b) => toDate(b.endsAt).getTime() - toDate(a.endsAt).getTime()),
     [auctions, nowMs]
   );
 
@@ -164,13 +172,19 @@ export const HomePage: React.FC = () => {
 
   return (
     <main className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-6 sm:py-9 space-y-12">
-      {/* Aviso explícito SOLO en entorno de desarrollo cuando no hay anuncios reales */}
-      {usingPreviewFallback && isDevDemoAllowed && (
+      {loadError && (
+        <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] px-5 py-4 text-sm">
+          {loadError}
+        </div>
+      )}
+
+      {/* Aviso explícito SOLO en entorno de desarrollo cuando se muestra /demoAuctions */}
+      {usingDevDemoCollection && isDevDemoAllowed && (
         <div className="rounded-xl bg-[#0F1E36] text-white px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="text-xs sm:text-sm text-[#E2E8F0] leading-relaxed">
             <strong className="text-white">Catálogo de demostración (solo desarrollo):</strong>{' '}
-            estos vehículos ficticios son solo referencia visual en local, no admiten pujas ni
-            notificaciones reales y nunca se publican en producción.
+            estos vehículos ficticios proceden de la colección aislada de desarrollo y nunca se
+            publican en producción.
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <Link
@@ -337,6 +351,50 @@ export const HomePage: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
             {endingSoonAuctions.map((lot) => (
+              <AuctionCard key={lot.id} auction={lot} nowMs={nowMs} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* SECCIÓN 2B: PRÓXIMAS SUBASTAS */}
+      {!loading && !hasActiveFilters && upcomingAuctions.length > 0 && (
+        <section aria-labelledby="upcoming-heading" className="space-y-5">
+          <div>
+            <h2
+              id="upcoming-heading"
+              className="font-display text-2xl font-semibold text-[#0F1E36]"
+            >
+              Próximas subastas
+            </h2>
+            <p className="mt-1 text-sm text-[#64748B]">
+              Vehículos verificados con apertura programada próximamente.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {upcomingAuctions.map((lot) => (
+              <AuctionCard key={lot.id} auction={lot} nowMs={nowMs} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* SECCIÓN 2C: SUBASTAS FINALIZADAS */}
+      {!loading && !hasActiveFilters && endedAuctions.length > 0 && (
+        <section aria-labelledby="ended-heading" className="space-y-5">
+          <div>
+            <h2
+              id="ended-heading"
+              className="font-display text-2xl font-semibold text-[#0F1E36]"
+            >
+              Subastas finalizadas
+            </h2>
+            <p className="mt-1 text-sm text-[#64748B]">
+              Resultados históricos cerrados con precio final adjudicado o sin reserva alcanzada.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {endedAuctions.slice(0, 3).map((lot) => (
               <AuctionCard key={lot.id} auction={lot} nowMs={nowMs} />
             ))}
           </div>

@@ -7,7 +7,9 @@ import {
   formatKilometers,
   getCountdown,
   getEffectiveStatusLabel,
+  toDate,
 } from '../lib/format';
+import { isLocalPreviewEnabled } from '../lib/previewMode';
 import { isDemoAuction, type Auction } from '../types/models';
 import { VehicleConditionCompactLabels } from './VehicleConditionBadges';
 import { VehicleImage } from './VehicleImage';
@@ -18,11 +20,13 @@ interface AuctionCardProps {
 }
 
 export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
-  const countdown = getCountdown(auction.endsAt, nowMs);
+  const startsAtMs = toDate(auction.startsAt).getTime();
+  const isUpcoming = auction.status === 'active' && startsAtMs > nowMs;
+  const countdown = getCountdown(isUpcoming ? auction.startsAt : auction.endsAt, nowMs);
   const displayPrice = auction.currentBid > 0 ? auction.currentBid : auction.startingPrice;
   const statusLabel = getEffectiveStatusLabel(auction, nowMs);
-  const isLive = auction.status === 'active' && !countdown.expired;
-  const demoLot = isDemoAuction(auction);
+  const isLive = auction.status === 'active' && !isUpcoming && !countdown.expired;
+  const demoLot = isDemoAuction(auction) && !isLocalPreviewEnabled();
 
   return (
     <Link
@@ -41,15 +45,25 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
         <div className="absolute inset-x-3 top-3 flex items-center justify-between gap-2">
           <span
             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs font-semibold tabular-nums backdrop-blur-sm ${
-              isLive
-                ? countdown.urgent
-                  ? 'bg-[#C2410C] text-white'
-                  : 'bg-[#0F1E36]/85 text-white'
-                : 'bg-[#1E293B]/85 text-[#E2E8F0]'
+              isUpcoming
+                ? 'bg-[#1D4ED8]/90 text-white'
+                : isLive
+                  ? countdown.urgent
+                    ? 'bg-[#C2410C] text-white'
+                    : 'bg-[#0F1E36]/85 text-white'
+                  : 'bg-[#1E293B]/85 text-[#E2E8F0]'
             }`}
           >
             <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{demoLot ? 'Demo (solo pruebas)' : isLive ? countdown.compact : statusLabel}</span>
+            <span>
+              {demoLot
+                ? 'Demo (solo pruebas)'
+                : isUpcoming
+                  ? `Abre en ${countdown.compact}`
+                  : isLive
+                    ? countdown.compact
+                    : statusLabel}
+            </span>
           </span>
 
           {auction.youtubeVideoId && (
@@ -68,11 +82,13 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction, nowMs }) => {
           <span>
             {demoLot
               ? 'Catálogo demo'
-              : auction.hasReserve
-                ? auction.reserveMet
-                  ? 'Reserva alcanzada'
-                  : 'Con reserva'
-                : 'Sin reserva'}
+              : isUpcoming
+                ? 'Próxima subasta'
+                : auction.hasReserve
+                  ? auction.reserveMet
+                    ? 'Reserva alcanzada'
+                    : 'Con reserva'
+                  : 'Sin reserva'}
           </span>
         </div>
 

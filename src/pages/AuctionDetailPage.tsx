@@ -19,7 +19,6 @@ import {
 import { VehicleImage } from '../components/VehicleImage';
 import { YouTubeEmbed } from '../components/YouTubeEmbed';
 import { useAuth } from '../context/AuthContext';
-import { SHOWCASE_AUCTIONS } from '../data/showcaseCatalog';
 import {
   CATEGORY_LABELS,
   STATUS_LABELS,
@@ -29,6 +28,7 @@ import {
   formatRelativeTimeEs,
   getCountdown,
   getEffectiveStatusLabel,
+  toDate,
 } from '../lib/format';
 import {
   finalizeExpiredAuction,
@@ -51,7 +51,7 @@ import {
 
 export const AuctionDetailPage: React.FC = () => {
   const { slugOrId = '' } = useParams();
-  const { firebaseUser, userAccount, isAdmin, settings, openAuthModal } = useAuth();
+  const { firebaseUser, userAccount, isAdmin, isLocalPreview, settings, openAuthModal } = useAuth();
 
   const [auction, setAuction] = useState<Auction | null>(null);
   const [bids, setBids] = useState<Bid[]>([]);
@@ -95,9 +95,8 @@ export const AuctionDetailPage: React.FC = () => {
       setAuction(found);
       setLoading(false);
 
-      if (isDemoAuction(found)) {
-        const seed = SHOWCASE_AUCTIONS.find((s) => s.auction.id === found.id);
-        setBids(seed ? seed.sampleBids : []);
+      if (isDemoAuction(found) && !isLocalPreview) {
+        setBids([]);
         return;
       }
 
@@ -147,9 +146,9 @@ export const AuctionDetailPage: React.FC = () => {
     return () => window.clearInterval(id);
   }, []);
 
-  // Seguimiento y datos privados SOLO para vendedor o administrador en subastas reales
+  // Seguimiento y datos privados para vendedor o administrador (solo lectura en previsualización)
   useEffect(() => {
-    if (!auction || isDemoAuction(auction) || !firebaseUser) {
+    if (!auction || (!isLocalPreview && isDemoAuction(auction)) || !firebaseUser) {
       setPrivateDetails(null);
       setFollowing(false);
       return;
@@ -164,7 +163,15 @@ export const AuctionDetailPage: React.FC = () => {
     } else {
       setPrivateDetails(null);
     }
-  }, [auction?.id, auction?.sellerId, auction?.isShowcasePreview, auction?.isDemo, firebaseUser?.uid, isAdmin]);
+  }, [
+    auction?.id,
+    auction?.sellerId,
+    auction?.isShowcasePreview,
+    auction?.isDemo,
+    firebaseUser?.uid,
+    isAdmin,
+    isLocalPreview,
+  ]);
 
   const countdown = useMemo(
     () => (auction ? getCountdown(auction.endsAt, nowMs) : null),
@@ -173,6 +180,7 @@ export const AuctionDetailPage: React.FC = () => {
 
   useEffect(() => {
     if (
+      !isLocalPreview &&
       auction &&
       !isDemoAuction(auction) &&
       auction.status === 'active' &&
@@ -181,7 +189,15 @@ export const AuctionDetailPage: React.FC = () => {
     ) {
       void finalizeExpiredAuction(auction.id);
     }
-  }, [auction?.id, auction?.status, auction?.isShowcasePreview, auction?.isDemo, countdown?.expired, firebaseUser]);
+  }, [
+    auction?.id,
+    auction?.status,
+    auction?.isShowcasePreview,
+    auction?.isDemo,
+    countdown?.expired,
+    firebaseUser,
+    isLocalPreview,
+  ]);
 
   const minNextBid = useMemo(() => {
     if (!auction) return 0;
@@ -202,6 +218,13 @@ export const AuctionDetailPage: React.FC = () => {
     if (!auction) return;
     setBidError(null);
     setBidSuccess(null);
+
+    if (isLocalPreview) {
+      setBidError(
+        'Modo previsualización local: las pujas reales están deshabilitadas (solo lectura sin conexión a Firebase).'
+      );
+      return;
+    }
 
     if (!firebaseUser || !userAccount) {
       openAuthModal('Inicia sesión con tu cuenta verificada para participar en esta subasta.');
@@ -262,6 +285,12 @@ export const AuctionDetailPage: React.FC = () => {
 
   const handleToggleFollow = async () => {
     if (!auction) return;
+    if (isLocalPreview) {
+      setBidError(
+        'Modo previsualización local (solo lectura): el seguimiento de subastas está deshabilitado sin conexión a Firebase.'
+      );
+      return;
+    }
     if (!firebaseUser) {
       openAuthModal('Accede a tu cuenta para seguir esta subasta.');
       return;
@@ -318,8 +347,11 @@ export const AuctionDetailPage: React.FC = () => {
       : [auction.coverImage];
   const isSeller = Boolean(firebaseUser && auction.sellerId === firebaseUser.uid);
   const isHighestBidder = Boolean(firebaseUser && auction.highestBidderId === firebaseUser.uid);
-  const canBid = auction.status === 'active' && !countdown?.expired && !isSeller;
-  const isLive = auction.status === 'active' && !countdown?.expired;
+  const startsAtMs = toDate(auction.startsAt).getTime();
+  const isUpcoming = auction.status === 'active' && startsAtMs > nowMs;
+  const startsCountdown = isUpcoming ? getCountdown(auction.startsAt, nowMs) : null;
+  const canBid = auction.status === 'active' && !isUpcoming && !countdown?.expired && !isSeller;
+  const isLive = auction.status === 'active' && !isUpcoming && !countdown?.expired;
 
   return (
     <main className="mx-auto max-w-[1280px] px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
@@ -610,12 +642,12 @@ export const AuctionDetailPage: React.FC = () => {
                   Estado del lote
                 </span>
                 <span className="mt-0.5 block text-sm font-semibold text-white">
-                  {getEffectiveStatusLabel(auction, nowMs)}
+                  {isUpcoming ? 'Próxima subasta' : getEffectiveStatusLabel(auction, nowMs)}
                 </span>
               </div>
               <div className="text-right">
                 <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-                  Cierre
+                  {isUpcoming ? 'Apertura' : 'Cierre'}
                 </span>
                 <span
                   className={`mt-0.5 inline-flex items-center gap-1.5 font-mono text-lg font-semibold tabular-nums ${
@@ -623,7 +655,13 @@ export const AuctionDetailPage: React.FC = () => {
                   }`}
                 >
                   <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{isLive ? countdown?.compact : formatDateTimeEs(auction.endsAt)}</span>
+                  <span>
+                    {isUpcoming
+                      ? `Abre en ${startsCountdown?.compact || ''}`
+                      : isLive
+                        ? countdown?.compact
+                        : formatDateTimeEs(auction.endsAt)}
+                  </span>
                 </span>
               </div>
             </div>
@@ -673,7 +711,65 @@ export const AuctionDetailPage: React.FC = () => {
               )}
 
               {/* Formulario de puja con confirmación explícita anti-pulsaciones accidentales */}
-              {isDemoAuction(auction) ? (
+              {isLocalPreview && isLive ? (
+                <div className="space-y-4">
+                  <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 space-y-2 text-xs text-[#92400E]">
+                    <p className="font-semibold">
+                      Modo previsualización local — Pujas deshabilitadas (solo lectura)
+                    </p>
+                    <p className="leading-relaxed">
+                      Están visibles los importes, el estado de reserva, la cuenta atrás y el
+                      historial ficticio. Ninguna puja ni acción se envía a Firebase.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="bid-amount-preview"
+                      className="block text-xs font-semibold text-[#0F1E36] mb-1.5"
+                    >
+                      Siguiente puja orientativa (mínimo {formatCurrencyEur(minNextBid)})
+                    </label>
+                    <input
+                      id="bid-amount-preview"
+                      type="number"
+                      value={bidAmountInput}
+                      readOnly
+                      disabled
+                      className="w-full rounded-lg border border-[#DCE3EC] bg-[#F4F6F9] px-4 py-3 font-mono text-lg font-bold tabular-nums text-[#64748B] min-h-[48px] cursor-not-allowed"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled
+                    className="w-full rounded-lg bg-[#94A3B8] px-6 py-3.5 text-sm font-semibold text-white cursor-not-allowed min-h-[48px]"
+                  >
+                    Pujas deshabilitadas en modo previsualización
+                  </button>
+
+                  {bidError && (
+                    <p className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2.5 text-xs text-[#991B1B]">
+                      {bidError}
+                    </p>
+                  )}
+
+                  <div className="flex items-start gap-2 text-xs text-[#64748B] pt-1">
+                    <ShieldCheck
+                      className="h-4 w-4 text-[#0F1E36] shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Anti-sniping configurado ({settings.antiSnipingWindowSeconds}s / +
+                      {settings.antiSnipingExtensionSeconds}s). Comisión comprador:{' '}
+                      {settings.commissionsEnabled
+                        ? formatCurrencyEur(settings.buyerCommissionEur)
+                        : '0 € (lanzamiento gratuito)'}
+                      .
+                    </span>
+                  </div>
+                </div>
+              ) : isDemoAuction(auction) ? (
                 <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 space-y-2.5 text-xs text-[#92400E]">
                   <p className="font-semibold">
                     Vehículo de demostración (solo desarrollo — sin pujas reales)
@@ -809,15 +905,17 @@ export const AuctionDetailPage: React.FC = () => {
                 </form>
               ) : (
                 <div className="rounded-xl bg-[#F4F6F9] border border-[#DCE3EC] p-4 text-sm text-[#475569]">
-                  {isSeller
-                    ? auction.status === 'draft'
-                      ? 'Este anuncio es un borrador privado. Puedes seguir editándolo antes de enviarlo a revisión.'
-                      : auction.status === 'pending_review'
-                        ? 'Tu anuncio está pendiente de revisión y congelado. No se permiten cambios mientras moderación lo evalúa.'
-                        : 'Eres el vendedor de este vehículo. Por seguridad y transparencia no está permitido pujar en tus propios anuncios.'
-                    : auction.status === 'active' && countdown?.expired
-                      ? 'El plazo de esta subasta ha concluido y ya no admite nuevas pujas.'
-                      : `Estado actual del anuncio: ${STATUS_LABELS[auction.status]}.`}
+                  {isUpcoming
+                    ? `Subasta próxima programada. Apertura prevista el ${formatDateTimeEs(auction.startsAt)} con precio de salida de ${formatCurrencyEur(auction.startingPrice)}.`
+                    : isSeller
+                      ? auction.status === 'draft'
+                        ? 'Este anuncio es un borrador privado. Puedes seguir editándolo antes de enviarlo a revisión.'
+                        : auction.status === 'pending_review'
+                          ? 'Tu anuncio está pendiente de revisión y congelado. No se permiten cambios mientras moderación lo evalúa.'
+                          : 'Eres el vendedor de este vehículo. Por seguridad y transparencia no está permitido pujar en tus propios anuncios.'
+                      : auction.status === 'active' && countdown?.expired
+                        ? 'El plazo de esta subasta ha concluido y ya no admite nuevas pujas.'
+                        : `Estado actual del anuncio: ${STATUS_LABELS[auction.status]}.`}
                 </div>
               )}
 

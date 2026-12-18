@@ -67,7 +67,8 @@ const WIZARD_STEPS = [
 ] as const;
 
 export const PublishPage: React.FC = () => {
-  const { authReady, firebaseUser, userAccount, isAdmin, settings, openAuthModal } = useAuth();
+  const { authReady, firebaseUser, userAccount, isAdmin, isLocalPreview, settings, openAuthModal } =
+    useAuth();
   const [searchParams] = useSearchParams();
   const draftParam = searchParams.get('draft') || '';
   const resubmitParam = searchParams.get('resubmit') || '';
@@ -396,7 +397,7 @@ export const PublishPage: React.FC = () => {
       }
     }
     if (targetStep === 3) {
-      if (uploadedPhotos.length === 0) {
+      if (!isLocalPreview && uploadedPhotos.length === 0) {
         return 'Sube al menos una fotografía real del vehículo antes de continuar.';
       }
     }
@@ -456,6 +457,13 @@ export const PublishPage: React.FC = () => {
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    if (isLocalPreview) {
+      setError(
+        'Modo previsualización local (solo lectura): la subida de fotografías está deshabilitada sin conexión a Firebase. Puedes avanzar al paso siguiente para explorar el resto del formulario.'
+      );
+      e.target.value = '';
+      return;
+    }
     setError(null);
     setUploadingPhoto(true);
     setUploadProgress(0);
@@ -483,6 +491,12 @@ export const PublishPage: React.FC = () => {
   };
 
   const handleRemovePhoto = async (index: number) => {
+    if (isLocalPreview) {
+      setError(
+        'Modo previsualización local (solo lectura): no se pueden eliminar fotografías del catálogo ficticio.'
+      );
+      return;
+    }
     const target = uploadedPhotos[index];
     setUploadedPhotos((prev) => prev.filter((_, i) => i !== index));
     if (target) {
@@ -493,6 +507,12 @@ export const PublishPage: React.FC = () => {
   const handleSaveDraft = async () => {
     setError(null);
     setDraftSavedMsg(null);
+    if (isLocalPreview) {
+      setError(
+        'Modo previsualización local (solo lectura): guardar borradores está deshabilitado y no escribe datos en Firebase.'
+      );
+      return;
+    }
     for (const s of [1, 2, 3, 4, 5]) {
       const err = validateStep(s);
       if (err) {
@@ -520,6 +540,13 @@ export const PublishPage: React.FC = () => {
     e.preventDefault();
     setError(null);
     setDraftSavedMsg(null);
+
+    if (isLocalPreview) {
+      setError(
+        'Modo previsualización local (solo lectura): el envío y publicación de vehículos están bloqueados sin conexión a Firebase.'
+      );
+      return;
+    }
 
     for (const s of [1, 2, 3, 4, 5, 6]) {
       const err = validateStep(s);
@@ -616,6 +643,14 @@ export const PublishPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {isLocalPreview && (
+        <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
+          <strong>Formulario en modo previsualización (solo lectura):</strong> puedes recorrer los 6
+          pasos del asistente de publicación, pero la subida de fotografías, el guardado de
+          borradores y el envío a revisión están bloqueados sin conexión a Firebase.
+        </div>
+      )}
 
       {previousRejectReason && (
         <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E] flex items-start gap-2.5">

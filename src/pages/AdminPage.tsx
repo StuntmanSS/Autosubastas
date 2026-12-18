@@ -11,7 +11,6 @@ import {
 } from 'lucide-react';
 import { VehicleConditionCompactLabels } from '../components/VehicleConditionBadges';
 import { useAuth } from '../context/AuthContext';
-import { FIREBASE_RUNTIME_CONFIG } from '../lib/firebase';
 import { getActiveMediaProvider } from '../services/mediaService';
 import {
   DRIVABLE_STATUS_LABELS,
@@ -32,6 +31,7 @@ import {
   finalizeExpiredAuction,
   getAuctionApprovedSnapshot,
   getAuctionPrivateDetails,
+  getRuntimeEnvironmentSummary,
   grantAdminRole,
   isDedicatedDevFirebaseProject,
   isDemoCatalogEnvironmentEnabled,
@@ -43,6 +43,7 @@ import {
   updateAuctionAdminFlags,
   updateUserByAdmin,
   type AdminDashboardData,
+  type RuntimeEnvironmentSummary,
 } from '../services/auctionService';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
@@ -63,13 +64,26 @@ type AdminTab =
   | 'audit';
 
 export const AdminPage: React.FC = () => {
-  const { authReady, firebaseUser, userAccount, isAdmin, isOwnerAdmin, refreshSettings } =
-    useAuth();
+  const {
+    authReady,
+    firebaseUser,
+    userAccount,
+    isAdmin,
+    isOwnerAdmin,
+    isLocalPreview,
+    refreshSettings,
+  } = useAuth();
   const [tab, setTab] = useState<AdminTab>('pending');
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [runtimeSummary, setRuntimeSummary] = useState<RuntimeEnvironmentSummary>({
+    environment: isLocalPreview ? 'local_preview' : 'development',
+    projectId: isLocalPreview ? 'sin-conexion-firebase' : 'Cargando...',
+    firestoreDatabaseId: isLocalPreview ? 'local-preview' : 'Cargando...',
+    isDedicatedDevProject: false,
+  });
 
   const [privateMap, setPrivateMap] = useState<Record<string, AuctionPrivateDetails | null>>({});
   const [snapshotMap, setSnapshotMap] = useState<Record<string, AuctionApprovedSnapshot | null>>(
@@ -109,6 +123,7 @@ export const AdminPage: React.FC = () => {
   useEffect(() => {
     if (authReady && isAdmin) {
       void loadAll();
+      void getRuntimeEnvironmentSummary().then((summary) => setRuntimeSummary(summary));
     }
   }, [authReady, isAdmin, loadAll]);
 
@@ -168,6 +183,12 @@ export const AdminPage: React.FC = () => {
 
   const handleModerate = async (auction: Auction, action: 'approve' | 'reject' | 'cancel') => {
     setFeedback(null);
+    if (isLocalPreview) {
+      setFeedback(
+        'Modo previsualización local (solo lectura): las acciones de moderación están bloqueadas y no se conectan a Firebase.'
+      );
+      return;
+    }
     setBusyId(auction.id);
     try {
       await moderateAuction({
@@ -195,6 +216,12 @@ export const AdminPage: React.FC = () => {
 
   const handleFinalizeExpired = async (auction: Auction) => {
     setFeedback(null);
+    if (isLocalPreview) {
+      setFeedback(
+        'Modo previsualización local (solo lectura): el cierre y adjudicación de subastas está bloqueado sin conexión a Firebase.'
+      );
+      return;
+    }
     setBusyId(auction.id);
     try {
       const finalStatus = await finalizeExpiredAuction(auction.id);
@@ -216,6 +243,12 @@ export const AdminPage: React.FC = () => {
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settingsDraft) return;
+    if (isLocalPreview) {
+      setFeedback(
+        'Modo previsualización local (solo lectura): la configuración global ficticia no puede guardarse en Firebase.'
+      );
+      return;
+    }
     setBusyId('settings');
     setFeedback(null);
     try {
@@ -231,6 +264,12 @@ export const AdminPage: React.FC = () => {
   };
 
   const handleSeedInitial = async () => {
+    if (isLocalPreview) {
+      setFeedback(
+        'Modo previsualización local (solo lectura): no se realizan escrituras en /demoAuctions.'
+      );
+      return;
+    }
     setBusyId('seed');
     setFeedback(null);
     try {
@@ -326,44 +365,61 @@ export const AdminPage: React.FC = () => {
           </p>
         </div>
 
-        {isDemoCatalogEnvironmentEnabled() && isDedicatedDevFirebaseProject() && isOwnerAdmin && (
-          <button
-            type="button"
-            disabled={busyId === 'seed'}
-            onClick={() => void handleSeedInitial()}
-            className="rounded-lg border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors self-start md:self-auto"
-          >
-            {busyId === 'seed'
-              ? 'Cargando demo...'
-              : 'Cargar catálogo demo en /demoAuctions (solo desarrollo)'}
-          </button>
-        )}
+        {!isLocalPreview &&
+          isDemoCatalogEnvironmentEnabled() &&
+          isDedicatedDevFirebaseProject() &&
+          isOwnerAdmin && (
+            <button
+              type="button"
+              disabled={busyId === 'seed'}
+              onClick={() => void handleSeedInitial()}
+              className="rounded-lg border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors self-start md:self-auto"
+            >
+              {busyId === 'seed'
+                ? 'Cargando demo...'
+                : 'Cargar catálogo demo en /demoAuctions (solo desarrollo)'}
+            </button>
+          )}
       </div>
+
+      {isLocalPreview && (
+        <div className="mt-4 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-4 text-xs text-[#92400E]">
+          <strong>Panel administrativo en modo previsualización (estrictamente solo lectura):</strong>{' '}
+          puedes explorar todas las pestañas (pendientes, activas, finalizadas, usuarios,
+          instantáneas inmutables, configuración y auditoría) e inspeccionar datos privados
+          ficticios. Ninguna operación de aprobación, rechazo, cancelación, gestión de usuarios o
+          configuración puede alcanzar Firebase.
+        </div>
+      )}
 
       {/* Diagnóstico compacto de infraestructura Spark */}
       <div className="mt-5 rounded-xl bg-white border border-[#DCE3EC] p-4 text-xs text-[#475569] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>
             Proyecto:{' '}
-            <strong className="font-mono text-[#0F1E36]">{FIREBASE_RUNTIME_CONFIG.projectId}</strong>
+            <strong className="font-mono text-[#0F1E36]">{runtimeSummary.projectId}</strong>
           </span>
           <span>
             Firestore:{' '}
             <strong className="font-mono text-[#0F1E36]">
-              {FIREBASE_RUNTIME_CONFIG.firestoreDatabaseId}
+              {runtimeSummary.firestoreDatabaseId}
             </strong>
           </span>
           <span>
             Medios:{' '}
             <strong className="text-[#0F1E36]">
-              {getActiveMediaProvider() === 'cloudinary_free'
-                ? 'Cloudinary Free (sin tarjeta)'
-                : 'Firestore gratuito (/auctionMedia)'}
+              {isLocalPreview
+                ? 'Fotografías locales de demostración (sin carga externa)'
+                : getActiveMediaProvider() === 'cloudinary_free'
+                  ? 'Cloudinary Free (sin tarjeta)'
+                  : 'Firestore gratuito (/auctionMedia)'}
             </strong>
           </span>
         </div>
         <span className="font-semibold text-[#166534] whitespace-nowrap">
-          Plan Spark 0 € · Sin Blaze ni servicios de pago
+          {isLocalPreview
+            ? 'Previsualización local aislada · Sin conexión a Firebase'
+            : 'Plan Spark 0 € · Sin Blaze ni servicios de pago'}
         </span>
       </div>
 
