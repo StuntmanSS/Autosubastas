@@ -53,12 +53,19 @@ function sanitizeDisplayName(raw: string | null | undefined, email: string | nul
   return safe.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
 }
 
+export function isOwnerAdminUser(firebaseUser: User | null): boolean {
+  return Boolean(
+    firebaseUser &&
+      firebaseUser.emailVerified &&
+      firebaseUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+  );
+}
+
 export async function checkIsAdmin(firebaseUser: User | null): Promise<boolean> {
   if (!firebaseUser || !firebaseUser.emailVerified) return false;
-  if (firebaseUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+  if (isOwnerAdminUser(firebaseUser)) {
     return true;
   }
-  const path = `admins/${firebaseUser.uid}`;
   try {
     const snap = await getDoc(doc(db, 'admins', firebaseUser.uid));
     return snap.exists();
@@ -110,7 +117,8 @@ export async function ensureUserDocuments(firebaseUser: User): Promise<UserAccou
       updatedAt: serverTimestamp(),
     });
 
-    const logId = generateSafeId('log');
+    // ID determinista vinculado 1-a-1 a la creación del usuario en firestore.rules
+    const logId = `log_reg_${uid}`;
     batch.set(doc(db, 'auditLogs', logId), {
       id: logId,
       actorId: uid,
@@ -294,24 +302,54 @@ export function subscribeToAuctionBids(
 
 // ==================== PUJAS ATÓMICAS Y CIERRE AUTOMÁTICO ====================
 
+function isPermissionDeniedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = 'code' in error ? String((error as { code?: unknown }).code || '') : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return code === 'permission-denied' || msg.includes('permission-denied') || msg.includes('missing or insufficient permissions');
+}
+
+function getNormalizedAntiSnipingParams(settings: PlatformSettings): {
+  windowSec: number;
+  extSec: number;
+} {
+  const rawWindow = Number.isFinite(settings.antiSnipingWindowSeconds)
+    ? Math.round(settings.antiSnipingWindowSeconds)
+    : DEFAULT_PLATFORM_SETTINGS.antiSnipingWindowSeconds;
+  const rawExt = Number.isFinite(settings.antiSnipingExtensionSeconds)
+    ? Math.round(settings.antiSnipingExtensionSeconds)
+    : DEFAULT_PLATFORM_SETTINGS.antiSnipingExtensionSeconds;
+
+  return {
+    windowSec: Math.max(0, Math.min(VALIDATION_LIMITS.ANTI_SNIPING_WINDOW_MAX, rawWindow)),
+    extSec: Math.max(0, Math.min(VALIDATION_LIMITS.ANTI_SNIPING_EXTENSION_MAX, rawExt)),
+  };
+}
+
 export async function placeAtomicBid(params: {
   auctionId: string;
   amount: number;
   user: User;
   userAccount: UserAccount;
   settings: PlatformSettings;
-}): Promise<{ newBidId: string; extended: boolean }> {
+}): Promise<{ newBidId: string; extended: boolean; extensionSeconds: number; reserveMet: boolean }> {
   const { auctionId, amount, user, userAccount, settings } = params;
   if (userAccount.status !== 'active') {
     throw new Error('Tu cuenta se encuentra suspendida y no puede realizar pujas.');
   }
   const roundedAmount = Math.round(amount);
   const auctionRef = doc(db, 'auctions', auctionId);
-  const bidId = generateSafeId('bid');
   const bidderPublicName = formatPublicBidderName(userAccount.displayName);
-  let extended = false;
+  const { windowSec, extSec } = getNormalizedAntiSnipingParams(settings);
 
-  try {
+  const executeAttempt = async (options: {
+    forceReserveMet?: boolean;
+    forceSnipingOverride?: boolean;
+  }): Promise<{ newBidId: string; extended: boolean; extensionSeconds: number; reserveMet: boolean }> => {
+    const bidId = generateSafeId('bid');
+    let extended = false;
+    let finalReserveMet = false;
+
     await runTransaction(db, async (tx) => {
       const auctionSnap = await tx.get(auctionRef);
       if (!auctionSnap.exists()) {
@@ -328,7 +366,8 @@ export async function placeAtomicBid(params: {
 
       const nowMs = Date.now();
       const endsAtDate = toDate(auction.endsAt);
-      if (nowMs >= endsAtDate.getTime()) {
+      const remainingMs = endsAtDate.getTime() - nowMs;
+      if (remainingMs <= 0) {
         throw new Error('El tiempo de esta subasta ha concluido.');
       }
 
@@ -343,14 +382,26 @@ export async function placeAtomicBid(params: {
         );
       }
 
-      // Protección anti-sniping: si la puja entra en los últimos N segundos, amplía el cierre
+      // Fórmula anti-sniping unificada con firestore.rules (validada en servidor contra request.time)
+      const inSnipingWindow =
+        typeof options.forceSnipingOverride === 'boolean'
+          ? options.forceSnipingOverride && windowSec > 0 && extSec > 0
+          : windowSec > 0 && extSec > 0 && remainingMs <= windowSec * 1000;
+
       let nextEndsAt: Timestamp | Date = auction.endsAt;
-      const windowMs = (settings.antiSnipingWindowSeconds || 120) * 1000;
-      const extMs = Math.min(180, settings.antiSnipingExtensionSeconds || 120) * 1000;
-      if (endsAtDate.getTime() - nowMs <= windowMs && extMs > 0) {
-        nextEndsAt = Timestamp.fromDate(new Date(endsAtDate.getTime() + extMs));
+      if (inSnipingWindow) {
+        nextEndsAt = Timestamp.fromMillis(endsAtDate.getTime() + extSec * 1000);
         extended = true;
+      } else {
+        extended = false;
       }
+
+      // Estado de reserva verificado en servidor contra /auctions/{id}/private/details
+      finalReserveMet = !auction.hasReserve
+        ? false
+        : auction.reserveMet
+          ? true
+          : Boolean(options.forceReserveMet);
 
       const bidRef = doc(db, 'auctions', auctionId, 'bids', bidId);
       tx.set(bidRef, {
@@ -380,17 +431,18 @@ export async function placeAtomicBid(params: {
         highestBidderId: user.uid,
         highestBidderName: bidderPublicName,
         lastBidId: bidId,
+        reserveMet: finalReserveMet,
         endsAt: nextEndsAt,
         updatedAt: serverTimestamp(),
       });
 
-      // Notificación interna para el pujador superado (solo si era otro usuario real)
+      // Notificación determinista (1-a-1) para el anterior máximo pujador real
       if (
         auction.highestBidderId &&
         auction.highestBidderId !== user.uid &&
         !auction.highestBidderId.startsWith('preview_')
       ) {
-        const outbidNotifId = generateSafeId('ntf');
+        const outbidNotifId = `outbid_${bidId}`;
         tx.set(doc(db, 'users', auction.highestBidderId, 'notifications', outbidNotifId), {
           id: outbidNotifId,
           userId: auction.highestBidderId,
@@ -403,8 +455,8 @@ export async function placeAtomicBid(params: {
         });
       }
 
-      // Registro histórico inmutable
-      const logId = generateSafeId('log');
+      // Registro histórico inmutable con ID determinista vinculado a la puja real
+      const logId = `log_bid_${bidId}`;
       tx.set(doc(db, 'auditLogs', logId), {
         id: logId,
         actorId: user.uid,
@@ -418,41 +470,131 @@ export async function placeAtomicBid(params: {
       });
     });
 
-    return { newBidId: bidId, extended };
-  } catch (error) {
-    if (error instanceof Error && !error.message.toLowerCase().includes('permission')) {
-      throw error;
+    return {
+      newBidId: bidId,
+      extended,
+      extensionSeconds: extended ? extSec : 0,
+      reserveMet: finalReserveMet,
+    };
+  };
+
+  try {
+    return await executeAttempt({ forceReserveMet: false });
+  } catch (firstErr) {
+    if (!isPermissionDeniedError(firstErr)) {
+      throw firstErr;
     }
-    handleFirestoreError(error, OperationType.WRITE, `auctions/${auctionId}/bids/${bidId}`);
+
+    // Reconciliación controlada ante validaciones del servidor (reserva confidencial alcanzada
+    // o leve desfase de reloj del dispositivo en el borde de la ventana anti-sniping).
+    const snap = await getDoc(auctionRef).catch(() => null);
+    const current = snap?.exists() ? (snap.data() as Auction) : null;
+    if (!current || current.status !== 'active' || current.sellerId === user.uid) {
+      handleFirestoreError(firstErr, OperationType.WRITE, `auctions/${auctionId}/bids`);
+    }
+
+    const remainingMs = toDate(current.endsAt).getTime() - Date.now();
+    const nearSnipingBoundary =
+      windowSec > 0 && extSec > 0 && Math.abs(remainingMs - windowSec * 1000) <= 20000;
+    const defaultInWindow = windowSec > 0 && extSec > 0 && remainingMs <= windowSec * 1000;
+
+    const candidates: Array<{ forceReserveMet: boolean; forceSnipingOverride?: boolean }> = [];
+    if (current.hasReserve && !current.reserveMet) {
+      candidates.push({ forceReserveMet: true });
+    }
+    if (nearSnipingBoundary) {
+      candidates.push({
+        forceReserveMet: current.hasReserve ? current.reserveMet : false,
+        forceSnipingOverride: !defaultInWindow,
+      });
+      if (current.hasReserve && !current.reserveMet) {
+        candidates.push({
+          forceReserveMet: true,
+          forceSnipingOverride: !defaultInWindow,
+        });
+      }
+    }
+
+    let lastError: unknown = firstErr;
+    for (const candidate of candidates) {
+      try {
+        return await executeAttempt(candidate);
+      } catch (err) {
+        lastError = err;
+        if (!isPermissionDeniedError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    handleFirestoreError(lastError, OperationType.WRITE, `auctions/${auctionId}/bids`);
   }
 }
 
-export async function finalizeExpiredAuction(auctionId: string): Promise<void> {
+export async function finalizeExpiredAuction(
+  auctionId: string
+): Promise<'ended_sold' | 'ended_no_sale' | null> {
   const auctionRef = doc(db, 'auctions', auctionId);
-  try {
+
+  const attemptClose = async (
+    overrideReserveMet?: boolean
+  ): Promise<'ended_sold' | 'ended_no_sale' | null> => {
+    let closedStatus: 'ended_sold' | 'ended_no_sale' | null = null;
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(auctionRef);
       if (!snap.exists()) return;
       const auction = snap.data() as Auction;
       if (auction.status !== 'active') return;
       if (Date.now() < toDate(auction.endsAt).getTime()) return;
-      const finalStatus =
-        auction.bidCount > 0 && (!auction.hasReserve || auction.reserveMet)
+
+      const resolvedReserveMet = !auction.hasReserve
+        ? false
+        : typeof overrideReserveMet === 'boolean'
+          ? overrideReserveMet
+          : auction.reserveMet;
+
+      const finalStatus: 'ended_sold' | 'ended_no_sale' =
+        auction.bidCount > 0 && (!auction.hasReserve || resolvedReserveMet)
           ? 'ended_sold'
           : 'ended_no_sale';
+
       tx.update(auctionRef, {
         status: finalStatus,
+        reserveMet: resolvedReserveMet,
         updatedAt: serverTimestamp(),
       });
+      closedStatus = finalStatus;
     });
+    return closedStatus;
+  };
+
+  try {
+    return await attemptClose();
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      // Compatibilidad con lotes previos cuya reserva se alcanzó antes de esta actualización:
+      // firestore.rules verifica el valor real contra /private/details y solo acepta el exacto.
+      try {
+        const snap = await getDoc(auctionRef);
+        if (snap.exists()) {
+          const auction = snap.data() as Auction;
+          if (auction.status === 'active' && auction.hasReserve) {
+            return await attemptClose(!auction.reserveMet);
+          }
+        }
+      } catch (retryError) {
+        console.warn('Cierre automático pendiente o ya aplicado:', retryError);
+      }
+    }
     console.warn('Cierre automático pendiente o ya aplicado:', error);
+    return null;
   }
 }
 
 // ==================== PUBLICACIÓN DE VEHÍCULOS ====================
 
 export interface SubmitVehicleInput {
+  auctionId?: string;
   title: string;
   make: string;
   model: string;
@@ -483,13 +625,17 @@ export async function submitVehicleAuction(
   input: SubmitVehicleInput,
   user: User,
   userAccount: UserAccount,
-  isAdmin: boolean
+  isAdmin: boolean,
+  settings?: PlatformSettings
 ): Promise<{ auctionId: string; slug: string; status: 'pending_review' | 'active' }> {
   if (userAccount.status !== 'active') {
     throw new Error('Tu cuenta está suspendida y no puede publicar vehículos.');
   }
 
-  const auctionId = generateSafeId('lot');
+  const auctionId =
+    input.auctionId && VALIDATION_LIMITS.ID_PATTERN.test(input.auctionId)
+      ? input.auctionId
+      : generateSafeId('lot');
   const slug = generateSlug(input.make, input.model, input.year, auctionId.slice(-5));
   const cleanHighlights = input.highlights
     .map((h) => h.trim().slice(0, VALIDATION_LIMITS.HIGHLIGHT_MAX_LEN))
@@ -508,8 +654,14 @@ export async function submitVehicleAuction(
   const durationDays = Math.min(30, Math.max(1, Math.round(input.durationDays)));
   const startsAt = Timestamp.fromDate(new Date());
   const endsAt = Timestamp.fromDate(new Date(Date.now() + durationDays * 24 * 3600 * 1000));
+  const requireApproval = settings ? settings.requireAdminApproval : true;
   const initialStatus: 'pending_review' | 'active' =
-    isAdmin && input.publishImmediatelyAsAdmin ? 'active' : 'pending_review';
+    (isAdmin && input.publishImmediatelyAsAdmin) || (!isAdmin && !requireApproval)
+      ? 'active'
+      : 'pending_review';
+
+  const hasValidReserve = Boolean(input.hasReserve && input.reservePrice > 0);
+  const finalReservePrice = hasValidReserve ? Math.max(1, Math.round(input.reservePrice)) : 0;
 
   const batch = writeBatch(db);
   const auctionRef = doc(db, 'auctions', auctionId);
@@ -543,7 +695,7 @@ export async function submitVehicleAuction(
     highestBidderId: '',
     highestBidderName: '',
     lastBidId: '',
-    hasReserve: Boolean(input.hasReserve && input.reservePrice > 0),
+    hasReserve: hasValidReserve,
     reserveMet: false,
     status: initialStatus,
     featured: false,
@@ -558,7 +710,7 @@ export async function submitVehicleAuction(
   batch.set(privateRef, {
     auctionId,
     sellerId: user.uid,
-    reservePrice: input.hasReserve ? Math.max(0, Math.round(input.reservePrice)) : 0,
+    reservePrice: finalReservePrice,
     vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
     registrationPlate: input.registrationPlate.trim().toUpperCase().slice(0, VALIDATION_LIMITS.PLATE_MAX),
     sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
@@ -568,7 +720,8 @@ export async function submitVehicleAuction(
     updatedAt: serverTimestamp(),
   });
 
-  const logId = generateSafeId('log');
+  // ID determinista vinculado 1-a-1 a la publicación en firestore.rules
+  const logId = `log_sub_${auctionId}`;
   batch.set(doc(db, 'auditLogs', logId), {
     id: logId,
     actorId: user.uid,
@@ -740,15 +893,21 @@ export async function moderateAuction(params: {
       updatedAt: serverTimestamp(),
     });
   } else if (action === 'reject') {
+    const cleanReason =
+      reason.trim().slice(0, VALIDATION_LIMITS.CANCEL_REASON_MAX) ||
+      'No cumple los requisitos de publicación.';
+    if (cleanReason.length < VALIDATION_LIMITS.CANCEL_REASON_MIN) {
+      throw new Error('Debes indicar un motivo de al menos 5 caracteres para rechazar la publicación.');
+    }
     batch.update(auctionRef, {
       status: 'rejected',
-      cancelReason: reason.trim().slice(0, VALIDATION_LIMITS.CANCEL_REASON_MAX) || 'No cumple los requisitos de publicación.',
+      cancelReason: cleanReason,
       updatedAt: serverTimestamp(),
     });
   } else {
     const cleanReason = reason.trim().slice(0, VALIDATION_LIMITS.CANCEL_REASON_MAX);
-    if (cleanReason.length < 5) {
-      throw new Error('Debes indicar un motivo justificado para cancelar la subasta.');
+    if (cleanReason.length < VALIDATION_LIMITS.CANCEL_REASON_MIN) {
+      throw new Error('Debes indicar un motivo justificado (mín. 5 caracteres) para cancelar la subasta.');
     }
     batch.update(auctionRef, {
       status: 'cancelled',
@@ -810,13 +969,11 @@ export async function updateAuctionAdminFlags(params: {
   auctionId: string;
   featured?: boolean;
   promoted?: boolean;
-  reserveMet?: boolean;
 }): Promise<void> {
   const { auctionId, ...flags } = params;
   const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
   if (typeof flags.featured === 'boolean') payload.featured = flags.featured;
   if (typeof flags.promoted === 'boolean') payload.promoted = flags.promoted;
-  if (typeof flags.reserveMet === 'boolean') payload.reserveMet = flags.reserveMet;
 
   try {
     await updateDoc(doc(db, 'auctions', auctionId), payload);
@@ -869,6 +1026,9 @@ export async function grantAdminRole(params: {
   adminName: string;
 }): Promise<void> {
   const { targetUid, targetEmail, adminUser, adminName } = params;
+  if (!isOwnerAdminUser(adminUser)) {
+    throw new Error('Solo el administrador propietario puede conceder permisos de administrador.');
+  }
   const batch = writeBatch(db);
   batch.set(doc(db, 'admins', targetUid), {
     uid: targetUid,
@@ -885,7 +1045,7 @@ export async function grantAdminRole(params: {
     action: 'admin_granted',
     targetType: 'admin',
     targetId: targetUid,
-    summary: `Permisos de administrador concedidos a ${targetEmail}.`,
+    summary: `Permisos de administrador delegado concedidos a ${targetEmail}.`,
     createdAt: serverTimestamp(),
   });
   try {
@@ -895,9 +1055,32 @@ export async function grantAdminRole(params: {
   }
 }
 
-export async function revokeAdminRole(targetUid: string): Promise<void> {
+export async function revokeAdminRole(params: {
+  targetUid: string;
+  targetEmail: string;
+  adminUser: User;
+  adminName: string;
+}): Promise<void> {
+  const { targetUid, targetEmail, adminUser, adminName } = params;
+  if (!isOwnerAdminUser(adminUser)) {
+    throw new Error('Solo el administrador propietario puede revocar permisos de administrador.');
+  }
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'admins', targetUid));
+  const logId = generateSafeId('log');
+  batch.set(doc(db, 'auditLogs', logId), {
+    id: logId,
+    actorId: adminUser.uid,
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'admin_revoked',
+    targetType: 'admin',
+    targetId: targetUid,
+    summary: `Permisos de administrador delegado revocados a ${targetEmail}.`,
+    createdAt: serverTimestamp(),
+  });
   try {
-    await deleteDoc(doc(db, 'admins', targetUid));
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `admins/${targetUid}`);
   }
@@ -908,9 +1091,20 @@ export async function savePlatformSettings(
   adminUser: User,
   adminName: string
 ): Promise<void> {
+  const normalizedSettings: Omit<PlatformSettings, 'updatedAt' | 'updatedBy'> = {
+    ...settings,
+    antiSnipingWindowSeconds: Math.max(
+      0,
+      Math.min(VALIDATION_LIMITS.ANTI_SNIPING_WINDOW_MAX, Math.round(settings.antiSnipingWindowSeconds))
+    ),
+    antiSnipingExtensionSeconds: Math.max(
+      0,
+      Math.min(VALIDATION_LIMITS.ANTI_SNIPING_EXTENSION_MAX, Math.round(settings.antiSnipingExtensionSeconds))
+    ),
+  };
   const batch = writeBatch(db);
   batch.set(doc(db, 'platformSettings', 'config'), {
-    ...settings,
+    ...normalizedSettings,
     updatedBy: adminUser.uid,
     updatedAt: serverTimestamp(),
   });
@@ -923,7 +1117,7 @@ export async function savePlatformSettings(
     action: 'settings_updated',
     targetType: 'platformSettings',
     targetId: 'config',
-    summary: `Reglas actualizadas (comisiones=${settings.commissionsEnabled ? 'activas' : 'desactivadas'}, aprobación=${settings.requireAdminApproval ? 'sí' : 'no'}).`,
+    summary: `Reglas actualizadas (comisiones=${normalizedSettings.commissionsEnabled ? 'activas' : 'desactivadas'}, aprobación=${normalizedSettings.requireAdminApproval ? 'sí' : 'no'}, anti-sniping=${normalizedSettings.antiSnipingWindowSeconds}s/+${normalizedSettings.antiSnipingExtensionSeconds}s).`,
     createdAt: serverTimestamp(),
   });
   try {

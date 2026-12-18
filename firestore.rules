@@ -48,20 +48,128 @@ service cloud.firestore {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
 
-    // Arranque seguro del primer administrador mediante correo verificado del propietario
-    // más registros explícitos en /admins/{uid} (nunca asignable desde el cliente).
-    function isAdmin() {
+    // Administrador propietario único (único autorizado para conceder/revocar administradores)
+    function isOwnerAdmin() {
       return isVerifiedUser()
-        && (
-          request.auth.token.email == 'stuntmanparts@gmail.com'
-          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-        );
+        && request.auth.token.email == 'stuntmanparts@gmail.com';
+    }
+
+    // Administrador propietario o administrador delegado registrado en /admins/{uid}
+    function isAdmin() {
+      return isOwnerAdmin()
+        || (isVerifiedUser()
+            && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     function isActiveUserAccount() {
       return isVerifiedUser()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    // ==================== HELPERS DE REGLAS DE NEGOCIO ====================
+
+    function hasPlatformSettings() {
+      return exists(/databases/$(database)/documents/platformSettings/config);
+    }
+
+    function getAntiSnipingWindowSec() {
+      return hasPlatformSettings()
+        ? get(/databases/$(database)/documents/platformSettings/config).data.antiSnipingWindowSeconds
+        : 120;
+    }
+
+    function getAntiSnipingExtensionSec() {
+      return hasPlatformSettings()
+        ? get(/databases/$(database)/documents/platformSettings/config).data.antiSnipingExtensionSeconds
+        : 120;
+    }
+
+    function requiresAdminApproval() {
+      return !hasPlatformSettings()
+        || get(/databases/$(database)/documents/platformSettings/config).data.requireAdminApproval == true;
+    }
+
+    // Fórmula anti-sniping exacta basada exclusivamente en request.time del servidor.
+    // Usa Timestamp + Duration (operación nativa de Firestore Rules v2).
+    function isValidBidEndsAt(existingEndsAt, incomingEndsAt) {
+      let windowSec = getAntiSnipingWindowSec();
+      let extSec = getAntiSnipingExtensionSec();
+      let inWindow = windowSec > 0
+        && extSec > 0
+        && existingEndsAt <= request.time + duration.value(windowSec, 's');
+      return inWindow
+        ? incomingEndsAt == existingEndsAt + duration.value(extSec, 's')
+        : incomingEndsAt == existingEndsAt;
+    }
+
+    function hasAuctionPrivateDetails(auctionId) {
+      return exists(/databases/$(database)/documents/auctions/$(auctionId)/private/details);
+    }
+
+    function getAuctionReservePrice(auctionId) {
+      return get(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice;
+    }
+
+    // Comprobación autoritativa del precio de reserva privado sin exponerlo a terceros
+    function computeExpectedReserveMet(auctionId, hasReserve, amount) {
+      return hasReserve
+        && hasAuctionPrivateDetails(auctionId)
+        && getAuctionReservePrice(auctionId) > 0
+        && amount >= getAuctionReservePrice(auctionId);
+    }
+
+    // ==================== VALIDADORES EXHAUSTIVOS DE LISTAS ====================
+
+    function isValidHighlightItem(items, idx) {
+      return items.size() <= idx
+        || (items[idx] is string && items[idx].size() >= 1 && items[idx].size() <= 160);
+    }
+
+    function isValidHighlightsList(items) {
+      return items is list
+        && items.size() <= 12
+        && isValidHighlightItem(items, 0)
+        && isValidHighlightItem(items, 1)
+        && isValidHighlightItem(items, 2)
+        && isValidHighlightItem(items, 3)
+        && isValidHighlightItem(items, 4)
+        && isValidHighlightItem(items, 5)
+        && isValidHighlightItem(items, 6)
+        && isValidHighlightItem(items, 7)
+        && isValidHighlightItem(items, 8)
+        && isValidHighlightItem(items, 9)
+        && isValidHighlightItem(items, 10)
+        && isValidHighlightItem(items, 11);
+    }
+
+    function isValidImageUrl(url) {
+      return url is string
+        && url.size() >= 1
+        && url.size() <= 1000
+        && url.matches('^(https://[a-zA-Z0-9._\\-/:%?=&+~#@!,]+|/src/assets/images/[a-zA-Z0-9._\\-]+\\.(jpg|jpeg|png|webp)|/assets/[a-zA-Z0-9._\\-]+\\.(jpg|jpeg|png|webp)|media://[a-zA-Z0-9_\\-]+)$');
+    }
+
+    function isValidGalleryItem(items, idx) {
+      return items.size() <= idx || isValidImageUrl(items[idx]);
+    }
+
+    function isValidGalleryImagesList(items) {
+      return items is list
+        && items.size() >= 1
+        && items.size() <= 12
+        && isValidGalleryItem(items, 0)
+        && isValidGalleryItem(items, 1)
+        && isValidGalleryItem(items, 2)
+        && isValidGalleryItem(items, 3)
+        && isValidGalleryItem(items, 4)
+        && isValidGalleryItem(items, 5)
+        && isValidGalleryItem(items, 6)
+        && isValidGalleryItem(items, 7)
+        && isValidGalleryItem(items, 8)
+        && isValidGalleryItem(items, 9)
+        && isValidGalleryItem(items, 10)
+        && isValidGalleryItem(items, 11);
     }
 
     // ==================== VALIDADORES DE ENTIDADES ====================
@@ -146,12 +254,10 @@ service cloud.firestore {
         && data.location is string && data.location.size() >= 2 && data.location.size() <= 80
         && data.province is string && data.province.size() >= 2 && data.province.size() <= 60
         && data.description is string && data.description.size() >= 20 && data.description.size() <= 4000
-        && data.highlights is list && data.highlights.size() <= 12
-        && (data.highlights.size() == 0 || (data.highlights[0] is string && data.highlights[0].size() <= 160))
-        && data.coverImage is string && data.coverImage.size() >= 1 && data.coverImage.size() <= 1000
-        && data.coverImage.matches('^(https://|/src/assets/images/|media://).*')
-        && data.galleryImages is list && data.galleryImages.size() <= 12
-        && (data.galleryImages.size() == 0 || (data.galleryImages[0] is string && data.galleryImages[0].size() <= 1000 && data.galleryImages[0].matches('^(https://|/src/assets/images/|media://).*')))
+        && isValidHighlightsList(data.highlights)
+        && isValidImageUrl(data.coverImage)
+        && isValidGalleryImagesList(data.galleryImages)
+        && data.coverImage == data.galleryImages[0]
         && isValidId(data.sellerId)
         && data.sellerName is string && data.sellerName.size() >= 2 && data.sellerName.size() <= 80
         && data.startingPrice is number && data.startingPrice >= 100 && data.startingPrice <= 20000000
@@ -216,7 +322,7 @@ service cloud.firestore {
         && isValidId(data.auctionId)
         && isValidSlug(data.auctionSlug)
         && data.auctionTitle is string && data.auctionTitle.size() >= 5 && data.auctionTitle.size() <= 120
-        && data.coverImage is string && data.coverImage.size() >= 1 && data.coverImage.size() <= 1000
+        && isValidImageUrl(data.coverImage)
         && data.amount is number && data.amount >= 100 && data.amount <= 50000000
         && data.createdAt is timestamp;
     }
@@ -230,7 +336,7 @@ service cloud.firestore {
         && data.userId == userId
         && isValidSlug(data.auctionSlug)
         && data.auctionTitle is string && data.auctionTitle.size() >= 5 && data.auctionTitle.size() <= 120
-        && data.coverImage is string && data.coverImage.size() >= 1 && data.coverImage.size() <= 1000
+        && isValidImageUrl(data.coverImage)
         && data.createdAt is timestamp;
     }
 
@@ -268,7 +374,7 @@ service cloud.firestore {
         && data.requireAdminApproval is bool
         && data.defaultAuctionDurationDays is int && data.defaultAuctionDurationDays >= 1 && data.defaultAuctionDurationDays <= 30
         && data.antiSnipingWindowSeconds is int && data.antiSnipingWindowSeconds >= 0 && data.antiSnipingWindowSeconds <= 600
-        && data.antiSnipingExtensionSeconds is int && data.antiSnipingExtensionSeconds >= 0 && data.antiSnipingExtensionSeconds <= 600
+        && data.antiSnipingExtensionSeconds is int && data.antiSnipingExtensionSeconds >= 0 && data.antiSnipingExtensionSeconds <= 180
         && data.minBidIncrementEur is number && data.minBidIncrementEur >= 50 && data.minBidIncrementEur <= 10000
         && data.commissionsEnabled is bool
         && data.buyerCommissionEur is number && data.buyerCommissionEur >= 0 && data.buyerCommissionEur <= 5000
@@ -298,12 +404,13 @@ service cloud.firestore {
     }
 
     function isValidAuctionMedia(data, mediaId) {
-      return data.keys().hasAll(['id', 'ownerId', 'dataUrl', 'mimeType', 'createdAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'dataUrl', 'mimeType', 'createdAt'])
+      return data.keys().hasAll(['id', 'ownerId', 'auctionId', 'dataUrl', 'mimeType', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'auctionId', 'dataUrl', 'mimeType', 'createdAt'])
         && isValidId(data.id)
         && data.id == mediaId
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
+        && isValidId(data.auctionId)
         && data.dataUrl is string && data.dataUrl.size() >= 30 && data.dataUrl.size() <= 450000
         && data.dataUrl.matches('^data:image/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$')
         && data.mimeType in ['image/jpeg', 'image/webp', 'image/png']
@@ -339,7 +446,9 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'suspendedReason', 'accountType', 'updatedAt']))
+          (isAdmin()
+            && existing().email != 'stuntmanparts@gmail.com'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'suspendedReason', 'accountType', 'updatedAt']))
           ||
           (isOwner(userId)
             && existing().status == 'active'
@@ -363,7 +472,7 @@ service cloud.firestore {
         allow update: if false;
       }
 
-      // Subcolección: Notificaciones del usuario
+      // Subcolección: Notificaciones del usuario (vinculadas estrictamente a eventos reales)
       match /notifications/{notificationId} {
         allow get: if isValidId(userId) && isValidId(notificationId) && (isOwner(userId) || isAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -374,12 +483,39 @@ service cloud.firestore {
           && incoming().read == false
           && incoming().createdAt == request.time
           && (
-            isAdmin()
-            || (isOwner(userId) && incoming().type == 'bid_placed')
-            || (incoming().type == 'outbid'
-                && 'auctionId' in incoming()
-                && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
-                && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid)
+            (isAdmin()
+              && incoming().type in ['auction_approved', 'auction_rejected', 'auction_cancelled', 'system']
+              && (
+                incoming().type == 'system'
+                || ('auctionId' in incoming()
+                    && isValidId(incoming().auctionId)
+                    && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId)))
+              ))
+            ||
+            // Notificación de sobrepuja: SOLO al anterior máximo pujador real, vinculada 1-a-1 a la nueva puja
+            (incoming().type == 'outbid'
+              && isActiveUserAccount()
+              && 'auctionId' in incoming()
+              && isValidId(incoming().auctionId)
+              && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
+              && get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == userId
+              && userId != request.auth.uid
+              && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid
+              && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.bidCount == get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.bidCount + 1
+              && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.updatedAt == request.time
+              && notificationId == 'outbid_' + getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.lastBidId)
+            ||
+            // Confirmación propia de puja: vinculada 1-a-1 a la puja atómica del mismo usuario
+            (isOwner(userId)
+              && isActiveUserAccount()
+              && incoming().type == 'bid_placed'
+              && 'auctionId' in incoming()
+              && isValidId(incoming().auctionId)
+              && exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
+              && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid
+              && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.bidCount == get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.bidCount + 1
+              && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.updatedAt == request.time
+              && notificationId == 'bid_' + getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.lastBidId)
           );
         allow update: if isVerifiedUser()
           && isValidId(userId)
@@ -416,17 +552,19 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 3. Registro de administradores (inaccesible para auto-escritura)
+    // 3. Registro de administradores (SOLO el administrador propietario puede conceder o revocar)
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isAdmin()
+      allow create: if isOwnerAdmin()
         && isValidId(userId)
+        && userId != request.auth.uid
         && isValidAdminRecord(incoming(), userId)
         && incoming().grantedBy == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(userId));
       allow update: if false;
-      allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid;
+      allow delete: if isOwnerAdmin() && isValidId(userId) && userId != request.auth.uid;
     }
 
     // 4. Subastas de vehículos
@@ -440,7 +578,7 @@ service cloud.firestore {
         || (isSignedIn() && existing().sellerId == request.auth.uid)
         || isAdmin();
 
-      // Publicación: usuario activo crea como pending_review; admin puede publicar lotes de muestra
+      // Publicación: respeta requireAdminApproval de platformSettings/config
       allow create: if isVerifiedUser()
         && isValidId(auctionId)
         && isValidAuction(incoming(), auctionId)
@@ -455,6 +593,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && incoming().endsAt > request.time
+        && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details)
         && (
           (isAdmin()
             && incoming().sellerId in [request.auth.uid, 'house_autosubastas']
@@ -462,44 +601,77 @@ service cloud.firestore {
           ||
           (isActiveUserAccount()
             && incoming().sellerId == request.auth.uid
-            && incoming().status == 'pending_review')
+            && incoming().status == (requiresAdminApproval() ? 'pending_review' : 'active'))
         );
 
-      // Actualización basada en acciones + bloqueo de estados terminales
+      // Actualización basada en acciones con transiciones estrictas y bloqueo de estados terminales
       allow update: if isVerifiedUser()
         && isValidId(auctionId)
         && isValidAuction(incoming(), auctionId)
         && incoming().id == existing().id
+        && incoming().slug == existing().slug
         && incoming().sellerId == existing().sellerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Acción 1 (Admin): moderación, cancelación justificada, destacados, reserva cumplida
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'startsAt', 'endsAt', 'featured', 'promoted', 'reserveMet', 'cancelReason', 'updatedAt'
-          ]))
+          // Acción 1a (Admin): aprobar subasta pendiente -> active
+          (isAdmin()
+            && existing().status == 'pending_review'
+            && incoming().status == 'active'
+            && incoming().endsAt > request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'startsAt', 'endsAt', 'updatedAt']))
           ||
-          // Acción 2 (Puja atómica): usuario verificado y activo, no vendedor, subasta activa y en plazo
+          // Acción 1b (Admin): rechazar subasta pendiente -> rejected (estado terminal)
+          (isAdmin()
+            && existing().status == 'pending_review'
+            && incoming().status == 'rejected'
+            && 'cancelReason' in incoming()
+            && incoming().cancelReason.size() >= 5
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt']))
+          ||
+          // Acción 1c (Admin): cancelar subasta activa con motivo justificado -> cancelled (estado terminal)
+          (isAdmin()
+            && existing().status == 'active'
+            && incoming().status == 'cancelled'
+            && 'cancelReason' in incoming()
+            && incoming().cancelReason.size() >= 5
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt']))
+          ||
+          // Acción 1d (Admin): destacados/promocionados (sin poder modificar status ni reserveMet)
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['featured', 'promoted', 'updatedAt'])
+            && (
+              (existing().status == 'active' && request.time < existing().endsAt)
+              || (existing().status in ['ended_sold', 'ended_no_sale', 'cancelled', 'rejected']
+                  && incoming().featured == false
+                  && incoming().promoted == false)
+            ))
+          ||
+          // Acción 2 (Puja atómica): validación de plazo, incremento, anti-sniping exacto y reserva automática
           (existing().status == 'active'
             && request.time < existing().endsAt
             && request.auth.uid != existing().sellerId
             && isActiveUserAccount()
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'currentBid', 'bidCount', 'highestBidderId', 'highestBidderName', 'lastBidId', 'endsAt', 'updatedAt'
+              'currentBid', 'bidCount', 'highestBidderId', 'highestBidderName',
+              'lastBidId', 'reserveMet', 'endsAt', 'updatedAt'
             ])
             && incoming().highestBidderId == request.auth.uid
             && incoming().bidCount == existing().bidCount + 1
             && incoming().currentBid >= (existing().currentBid == 0 ? existing().startingPrice : existing().currentBid + existing().minIncrement)
-            && incoming().endsAt >= existing().endsAt
-            && incoming().endsAt <= existing().endsAt + duration.value(180, 's')
+            && isValidBidEndsAt(existing().endsAt, incoming().endsAt)
             && isValidId(incoming().lastBidId)
-            && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId)))
+            && existsAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId))
+            && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId)).data.amount == incoming().currentBid
+            && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/bids/$(incoming().lastBidId)).data.bidderId == request.auth.uid
+            && incoming().reserveMet == computeExpectedReserveMet(auctionId, existing().hasReserve, incoming().currentBid))
           ||
-          // Acción 3 (Finalización automática validada por reloj del servidor)
+          // Acción 3 (Finalización validada por reloj del servidor y precio de reserva real)
           (existing().status == 'active'
             && request.time >= existing().endsAt
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-            && incoming().status == ((existing().bidCount > 0 && (!existing().hasReserve || existing().reserveMet)) ? 'ended_sold' : 'ended_no_sale'))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reserveMet', 'updatedAt'])
+            && incoming().reserveMet == computeExpectedReserveMet(auctionId, existing().hasReserve, existing().currentBid)
+            && incoming().status == ((existing().bidCount > 0 && (!existing().hasReserve || incoming().reserveMet)) ? 'ended_sold' : 'ended_no_sale'))
           ||
           // Acción 4 (Vendedor mientras está pendiente de revisión)
           (existing().status == 'pending_review'
@@ -507,7 +679,11 @@ service cloud.firestore {
             && isActiveUserAccount()
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'description', 'highlights', 'location', 'province', 'startingPrice', 'minIncrement', 'hasReserve', 'updatedAt'
-            ]))
+            ])
+            && (
+              (incoming().hasReserve == true && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice > 0)
+              || (incoming().hasReserve == false && getAfter(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice == 0)
+            ))
         );
 
       allow delete: if false;
@@ -523,11 +699,16 @@ service cloud.firestore {
           && isValidAuctionPrivateDetails(incoming(), auctionId)
           && (
             (isAdmin() && incoming().sellerId in [request.auth.uid, 'house_autosubastas'])
-            || incoming().sellerId == request.auth.uid
+            || (isActiveUserAccount() && incoming().sellerId == request.auth.uid)
           )
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/auctions/$(auctionId));
+          && existsAfter(/databases/$(database)/documents/auctions/$(auctionId))
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId == incoming().sellerId
+          && (
+            (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == true && incoming().reservePrice > 0)
+            || (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == false && incoming().reservePrice == 0)
+          );
         allow update: if isVerifiedUser()
           && isValidId(auctionId)
           && docId == 'details'
@@ -537,10 +718,24 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['moderationNotes', 'reservePrice', 'updatedAt']))
+            (isAdmin()
+              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'pending_review'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['moderationNotes', 'reservePrice', 'updatedAt'])
+              && (
+                (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == true && incoming().reservePrice > 0)
+                || (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == false && incoming().reservePrice == 0)
+              ))
+            || (isAdmin()
+              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status != 'pending_review'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['moderationNotes', 'updatedAt']))
             || (existing().sellerId == request.auth.uid
-                && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'pending_review'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['reservePrice', 'vin', 'registrationPlate', 'sellerPhone', 'updatedAt']))
+              && isActiveUserAccount()
+              && get(/databases/$(database)/documents/auctions/$(auctionId)).data.status == 'pending_review'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['reservePrice', 'vin', 'registrationPlate', 'sellerPhone', 'updatedAt'])
+              && (
+                (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == true && incoming().reservePrice > 0)
+                || (getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.hasReserve == false && incoming().reservePrice == 0)
+              ))
           );
         allow delete: if false;
       }
@@ -565,15 +760,18 @@ service cloud.firestore {
           && isValidBid(incoming(), auctionId, bidId)
           && incoming().createdAt == request.time
           && isActiveUserAccount()
+          && exists(/databases/$(database)/documents/auctions/$(auctionId))
+          && get(/databases/$(database)/documents/auctions/$(auctionId)).data.sellerId != request.auth.uid
           && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.lastBidId == bidId
           && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.currentBid == incoming().amount
-          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.highestBidderId == request.auth.uid;
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.highestBidderId == request.auth.uid
+          && getAfter(/databases/$(database)/documents/auctions/$(auctionId)).data.updatedAt == request.time;
         allow update: if false;
         allow delete: if false;
       }
     }
 
-    // 5. Índice de pujas por usuario ("Mis pujas")
+    // 5. Índice de pujas por usuario ("Mis pujas") — verificado campo a campo contra la puja original
     match /userBids/{userBidId} {
       allow get: if isValidId(userBidId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
@@ -581,7 +779,18 @@ service cloud.firestore {
         && isValidId(userBidId)
         && isValidUserBidIndex(incoming(), userBidId)
         && incoming().createdAt == request.time
-        && existsAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId));
+        && isActiveUserAccount()
+        && existsAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId))
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId)).data.id == userBidId
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId)).data.bidderId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId)).data.bidderId == incoming().userId
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId)).data.auctionId == incoming().auctionId
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId)).data.amount == incoming().amount
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)/bids/$(userBidId)).data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.lastBidId == userBidId
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.slug == incoming().auctionSlug
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.title == incoming().auctionTitle
+        && getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.coverImage == incoming().coverImage;
       allow update: if false;
       allow delete: if false;
     }
@@ -603,29 +812,108 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 7. Registro histórico inmutable de auditoría
+    // 7. Registro histórico inmutable de auditoría (vinculado a operaciones reales)
     match /auditLogs/{logId} {
       allow get: if isValidId(logId) && isSignedIn() && (existing().actorId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().actorId == request.auth.uid || isAdmin());
       allow create: if isVerifiedUser()
         && isValidId(logId)
         && isValidAuditLog(incoming(), logId)
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (
+          // Registro de alta de cuenta nueva (vinculado 1-a-1 a la creación de /users/{uid})
+          (incoming().actorRole == 'user'
+            && incoming().action == 'user_registered'
+            && incoming().targetType == 'user'
+            && incoming().targetId == request.auth.uid
+            && logId == 'log_reg_' + request.auth.uid
+            && !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.createdAt == request.time)
+          ||
+          // Registro de puja real (vinculado 1-a-1 a la transacción atómica de puja)
+          (incoming().actorRole == 'user'
+            && incoming().action == 'bid_placed'
+            && incoming().targetType == 'auction'
+            && isActiveUserAccount()
+            && exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.highestBidderId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.bidCount == get(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.bidCount + 1
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.updatedAt == request.time
+            && logId == 'log_bid_' + getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.lastBidId)
+          ||
+          // Registro de publicación de vehículo (vinculado 1-a-1 a la creación de /auctions/{targetId})
+          (incoming().actorRole == 'user'
+            && incoming().action == 'auction_submitted'
+            && incoming().targetType == 'auction'
+            && isActiveUserAccount()
+            && logId == 'log_sub_' + incoming().targetId
+            && !exists(/databases/$(database)/documents/auctions/$(incoming().targetId))
+            && existsAfter(/databases/$(database)/documents/auctions/$(incoming().targetId))
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.sellerId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)).data.createdAt == request.time)
+          ||
+          // Acciones administrativas (bloqueadas para usuarios normales)
+          (incoming().actorRole == 'admin'
+            && isAdmin()
+            && (
+              (incoming().action in ['auction_submitted', 'auction_approve', 'auction_reject', 'auction_cancel']
+                && incoming().targetType == 'auction'
+                && existsAfter(/databases/$(database)/documents/auctions/$(incoming().targetId)))
+              || (incoming().action in ['user_suspended', 'user_updated']
+                && incoming().targetType == 'user'
+                && exists(/databases/$(database)/documents/users/$(incoming().targetId)))
+              || (incoming().action == 'settings_updated'
+                && incoming().targetType == 'platformSettings'
+                && incoming().targetId == 'config')
+              || (incoming().action == 'catalog_initialized'
+                && incoming().targetType == 'system'
+                && incoming().targetId == 'initial_catalog')
+              || (incoming().action in ['admin_granted', 'admin_revoked']
+                && isOwnerAdmin()
+                && incoming().targetType == 'admin')
+            ))
+        );
       allow update: if false;
       allow delete: if false;
     }
 
-    // 8. Media comprimida temporal para fotos subidas por usuarios
+    // 8. Media comprimida en plan gratuito (privada mientras el anuncio no esté publicado)
     match /auctionMedia/{mediaId} {
-      allow get: if isValidId(mediaId);
+      allow get: if isValidId(mediaId) && (
+        (isSignedIn() && existing().ownerId == request.auth.uid)
+        || isAdmin()
+        || (
+          'auctionId' in existing()
+          && isValidId(existing().auctionId)
+          && exists(/databases/$(database)/documents/auctions/$(existing().auctionId))
+          && get(/databases/$(database)/documents/auctions/$(existing().auctionId)).data.status in ['active', 'ended_sold', 'ended_no_sale']
+        )
+      );
       allow list: if false;
       allow create: if isVerifiedUser()
         && isValidId(mediaId)
         && isValidAuctionMedia(incoming(), mediaId)
         && incoming().createdAt == request.time
-        && isActiveUserAccount();
+        && isActiveUserAccount()
+        && (
+          !exists(/databases/$(database)/documents/auctions/$(incoming().auctionId))
+          || get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.sellerId == request.auth.uid
+        );
       allow update: if false;
-      allow delete: if isVerifiedUser() && isValidId(mediaId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser()
+        && isValidId(mediaId)
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && (
+              !('auctionId' in existing())
+              || !exists(/databases/$(database)/documents/auctions/$(existing().auctionId))
+              || get(/databases/$(database)/documents/auctions/$(existing().auctionId)).data.status in ['pending_review', 'rejected']
+            )
+          )
+        );
     }
   }
 }

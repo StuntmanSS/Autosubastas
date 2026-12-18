@@ -1,10 +1,12 @@
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { generateSafeId } from '../lib/format';
+import { VALIDATION_LIMITS } from '../types/models';
 
 const mediaCache = new Map<string, string>();
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const SAFE_CLOUDINARY_PARAM = /^[a-zA-Z0-9_-]{2,64}$/;
 
 const CLOUDINARY_CLOUD_NAME = (import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
 const CLOUDINARY_UPLOAD_PRESET = (import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || '').trim();
@@ -12,7 +14,8 @@ const CLOUDINARY_UPLOAD_PRESET = (import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET 
 export type FreeMediaProvider = 'cloudinary_free' | 'firestore_free';
 
 export function getActiveMediaProvider(): FreeMediaProvider {
-  return CLOUDINARY_CLOUD_NAME && CLOUDINARY_UPLOAD_PRESET
+  return SAFE_CLOUDINARY_PARAM.test(CLOUDINARY_CLOUD_NAME) &&
+    SAFE_CLOUDINARY_PARAM.test(CLOUDINARY_UPLOAD_PRESET)
     ? 'cloudinary_free'
     : 'firestore_free';
 }
@@ -25,11 +28,37 @@ export function getMaxPhotosForActiveProvider(): number {
 export interface UploadedVehiclePhoto {
   url: string;
   mediaId?: string;
+  auctionId: string;
   provider: FreeMediaProvider;
 }
 
 /**
- * Comprime la fotografía en el navegador (máx. 1280 px, <= 340 KB) para
+ * Verifica que el archivo realmente decodifica como una imagen válida antes de subirlo
+ * (evita subir binarios camuflados con MIME falsificado tanto a Firestore como a Cloudinary).
+ */
+async function verifyDecodableImage(file: File): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('El archivo seleccionado no es una imagen válida o está dañado.'));
+    };
+    img.onload = () => {
+      const validDims = img.naturalWidth >= 100 && img.naturalHeight >= 100;
+      URL.revokeObjectURL(objectUrl);
+      if (!validDims) {
+        reject(new Error('La fotografía es demasiado pequeña (mínimo 100 × 100 píxeles).'));
+        return;
+      }
+      resolve();
+    };
+    img.src = objectUrl;
+  });
+}
+
+/**
+ * Comprime la fotografía en el navegador (máx. 1280 px, <= 440 KB Base64) para
  * almacenarla en la colección /auctionMedia del plan gratuito de Firestore
  * sin sobrecargar el documento de subasta ni requerir facturación Blaze.
  */
@@ -80,17 +109,32 @@ async function compressImageToDataUrl(file: File, maxDimension = 1280, quality =
 
 /**
  * Subida real a Cloudinary Free Tier (sin tarjeta de crédito, 25 créditos/mes gratis)
- * mediante preset unsigned configurado por el propietario.
+ * mediante preset unsigned endurecido en el panel de Cloudinary.
+ *
+ * IMPORTANTE (restricciones recomendadas en Cloudinary Dashboard para el preset unsigned):
+ * - Allowed formats: jpg, jpeg, png, webp
+ * - Max file size: 5 MB
+ * - Asset folder fija: autosubastas/vehicles (disallow public_id/folder override)
+ * - Overwrite: false | Unique filename: true
+ * - Incoming transformation: c_limit,w_1920,h_1920,q_auto:good
  */
 async function uploadToCloudinaryFree(
   file: File,
+  auctionId: string,
   onProgress?: (percent: number) => void
 ): Promise<UploadedVehiclePhoto> {
+  if (!SAFE_CLOUDINARY_PARAM.test(CLOUDINARY_CLOUD_NAME) || !SAFE_CLOUDINARY_PARAM.test(CLOUDINARY_UPLOAD_PRESET)) {
+    throw new Error('Configuración de Cloudinary inválida. Revisa VITE_CLOUDINARY_CLOUD_NAME y VITE_CLOUDINARY_UPLOAD_PRESET.');
+  }
+
+  await verifyDecodableImage(file);
+
   const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(CLOUDINARY_CLOUD_NAME)}/image/upload`;
+  const expectedPrefix = `https://res.cloudinary.com/${CLOUDINARY_CLOUD_NAME}/image/upload/`;
   const formData = new FormData();
   formData.append('file', file);
   formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
-  formData.append('folder', 'autosubastas/vehicles');
+  // No enviamos public_id ni folder modificable si el preset ya fija la carpeta en el servidor de Cloudinary
 
   return new Promise<UploadedVehiclePhoto>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -114,18 +158,26 @@ async function uploadToCloudinaryFree(
       try {
         const parsed = JSON.parse(xhr.responseText) as {
           secure_url?: string;
+          resource_type?: string;
           error?: { message?: string };
         };
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.secure_url) {
+        if (
+          xhr.status >= 200 &&
+          xhr.status < 300 &&
+          parsed.secure_url &&
+          parsed.resource_type === 'image' &&
+          parsed.secure_url.startsWith(expectedPrefix)
+        ) {
           resolve({
             url: parsed.secure_url,
+            auctionId,
             provider: 'cloudinary_free',
           });
         } else {
           reject(
             new Error(
               `Cloudinary rechazó la subida (${xhr.status}): ${
-                parsed.error?.message || 'verifica que el upload preset esté en modo Unsigned.'
+                parsed.error?.message || 'verifica que el upload preset esté en modo Unsigned y permita imágenes.'
               }`
             )
           );
@@ -142,12 +194,14 @@ async function uploadToCloudinaryFree(
 /**
  * Sube la fotografía del vehículo usando únicamente servicios 100 % gratuitos:
  * 1) Cloudinary Free Tier (si el propietario ha configurado sus variables gratuitas en .env).
- * 2) Firestore gratuito comprimido (/auctionMedia/{id}) sin tarjetas ni plan Blaze.
+ * 2) Firestore gratuito comprimido (/auctionMedia/{id}) vinculado a auctionId para impedir
+ *    lecturas públicas de fotos en borrador, pendientes o rechazadas.
  * Nunca simula subidas.
  */
 export async function uploadVehiclePhoto(
   file: File,
   ownerId: string,
+  auctionId: string,
   onProgress?: (percent: number) => void
 ): Promise<UploadedVehiclePhoto> {
   if (!ALLOWED_MIME_TYPES.has(file.type)) {
@@ -156,12 +210,16 @@ export async function uploadVehiclePhoto(
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new Error('Cada fotografía debe pesar como máximo 10 MB.');
   }
-
-  if (getActiveMediaProvider() === 'cloudinary_free') {
-    return uploadToCloudinaryFree(file, onProgress);
+  if (!VALIDATION_LIMITS.ID_PATTERN.test(auctionId)) {
+    throw new Error('Identificador de anuncio no válido para asociar fotografías.');
   }
 
-  onProgress?.(25);
+  if (getActiveMediaProvider() === 'cloudinary_free') {
+    return uploadToCloudinaryFree(file, auctionId, onProgress);
+  }
+
+  onProgress?.(20);
+  await verifyDecodableImage(file);
   const dataUrl = await compressImageToDataUrl(file);
   onProgress?.(65);
 
@@ -171,6 +229,7 @@ export async function uploadVehiclePhoto(
     await setDoc(doc(db, 'auctionMedia', mediaId), {
       id: mediaId,
       ownerId,
+      auctionId,
       dataUrl,
       mimeType: 'image/jpeg',
       createdAt: serverTimestamp(),
@@ -181,6 +240,7 @@ export async function uploadVehiclePhoto(
     return {
       url: refUrl,
       mediaId,
+      auctionId,
       provider: 'firestore_free',
     };
   } catch (error) {

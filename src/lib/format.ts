@@ -1,5 +1,5 @@
 import type { Timestamp } from 'firebase/firestore';
-import type { AuctionStatus, VehicleCategory } from '../types/models';
+import type { Auction, AuctionStatus, VehicleCategory } from '../types/models';
 
 export const CATEGORY_LABELS: Record<VehicleCategory, string> = {
   clasico: 'Clásicos',
@@ -18,6 +18,31 @@ export const STATUS_LABELS: Record<AuctionStatus, string> = {
   rejected: 'Rechazada',
   cancelled: 'Cancelada',
 };
+
+export function isAuctionEffectivelyEnded(
+  auction: Pick<Auction, 'status' | 'endsAt'>,
+  nowMs: number = Date.now()
+): boolean {
+  if (auction.status !== 'active') return true;
+  return toDate(auction.endsAt).getTime() <= nowMs;
+}
+
+export function getEffectiveStatusLabel(
+  auction: Pick<Auction, 'status' | 'endsAt' | 'bidCount' | 'hasReserve' | 'reserveMet'>,
+  nowMs: number = Date.now()
+): string {
+  if (auction.status !== 'active') {
+    return STATUS_LABELS[auction.status];
+  }
+  if (toDate(auction.endsAt).getTime() <= nowMs) {
+    if (auction.bidCount === 0) return 'Plazo finalizado · Sin pujas';
+    if (auction.hasReserve && !auction.reserveMet) {
+      return 'Plazo finalizado · Reserva no alcanzada';
+    }
+    return 'Plazo finalizado · Pendiente de cierre';
+  }
+  return STATUS_LABELS.active;
+}
 
 export function toDate(value: Timestamp | Date | null | undefined): Date {
   if (!value) return new Date(0);

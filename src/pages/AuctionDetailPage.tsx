@@ -13,6 +13,7 @@ import {
   formatKilometers,
   formatRelativeTimeEs,
   getCountdown,
+  getEffectiveStatusLabel,
 } from '../lib/format';
 import {
   finalizeExpiredAuction,
@@ -203,11 +204,18 @@ export const AuctionDetailPage: React.FC = () => {
         userAccount,
         settings,
       });
-      setBidSuccess(
-        res.extended
-          ? `Puja registrada por ${formatCurrencyEur(numericAmount)}. Se ha aplicado una extensión anti-sniping de 2 minutos.`
-          : `Puja registrada correctamente por ${formatCurrencyEur(numericAmount)}.`
-      );
+      const messages: string[] = [
+        `Puja registrada correctamente por ${formatCurrencyEur(numericAmount)}.`,
+      ];
+      if (res.reserveMet && auction.hasReserve && !auction.reserveMet) {
+        messages.push('Se ha alcanzado el precio de reserva.');
+      }
+      if (res.extended) {
+        messages.push(
+          `Se ha aplicado una extensión anti-sniping de ${res.extensionSeconds} segundos.`
+        );
+      }
+      setBidSuccess(messages.join(' '));
     } catch (err) {
       setBidError(
         err instanceof Error ? err.message : 'No se pudo procesar tu puja. Inténtalo de nuevo.'
@@ -483,9 +491,15 @@ export const AuctionDetailPage: React.FC = () => {
                   {auction.isShowcasePreview ? 'Ejemplo ficticio' : 'Anuncio real'}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{STATUS_LABELS[auction.status]}</span>
+                <span>{getEffectiveStatusLabel(auction, nowMs)}</span>
                 <span aria-hidden="true">·</span>
-                <span>{auction.hasReserve ? 'Con precio de reserva' : 'Sin reserva'}</span>
+                <span>
+                  {auction.hasReserve
+                    ? auction.reserveMet
+                      ? 'Reserva alcanzada'
+                      : 'Con precio de reserva'
+                    : 'Sin reserva'}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span>Vendedor: {auction.sellerName}</span>
               </div>
@@ -519,9 +533,9 @@ export const AuctionDetailPage: React.FC = () => {
                     countdown?.urgent ? 'text-[#B91C1C]' : 'text-[#111315]'
                   }`}
                 >
-                  {auction.status === 'active'
+                  {auction.status === 'active' && !countdown?.expired
                     ? countdown?.compact
-                    : STATUS_LABELS[auction.status]}
+                    : getEffectiveStatusLabel(auction, nowMs)}
                 </span>
                 <span className="mt-0.5 block text-xs text-[#555D66]">
                   {formatDateTimeEs(auction.endsAt)}
@@ -633,7 +647,9 @@ export const AuctionDetailPage: React.FC = () => {
               <div className="rounded-lg bg-[#F8F8F6] border border-[#E4E6E8] p-4 text-sm text-[#555D66]">
                 {isSeller
                   ? 'Eres el vendedor de este vehículo. Por seguridad y transparencia no está permitido pujar en tus propios anuncios.'
-                  : `Esta subasta se encuentra en estado: ${STATUS_LABELS[auction.status]}.`}
+                  : auction.status === 'active' && countdown?.expired
+                    ? 'El plazo de esta subasta ha concluido y ya no admite nuevas pujas. Cierre pendiente de confirmación en servidor.'
+                    : `Esta subasta se encuentra en estado: ${STATUS_LABELS[auction.status]}.`}
               </div>
             )}
 

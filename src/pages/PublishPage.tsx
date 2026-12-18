@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { CheckCircle2, Lock, Trash2, Upload } from 'lucide-react';
 import { VehicleImage } from '../components/VehicleImage';
 import { useAuth } from '../context/AuthContext';
-import { buildAuctionShareUrl, CATEGORY_LABELS } from '../lib/format';
+import { buildAuctionShareUrl, CATEGORY_LABELS, generateSafeId } from '../lib/format';
 import { submitVehicleAuction } from '../services/auctionService';
 import {
   deleteUploadedVehiclePhoto,
@@ -45,6 +45,7 @@ export const PublishPage: React.FC = () => {
   const [sellerPhone, setSellerPhone] = useState(userAccount?.phone || '');
   const [publishDirect, setPublishDirect] = useState(false);
 
+  const [draftAuctionId] = useState(() => generateSafeId('lot'));
   const [uploadedPhotos, setUploadedPhotos] = useState<UploadedVehiclePhoto[]>([]);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
@@ -117,7 +118,7 @@ export const PublishPage: React.FC = () => {
       const toProcess = Array.from(files).slice(0, remaining);
       for (let i = 0; i < toProcess.length; i++) {
         const file = toProcess[i];
-        const uploaded = await uploadVehiclePhoto(file, firebaseUser.uid, (pct) => {
+        const uploaded = await uploadVehiclePhoto(file, firebaseUser.uid, draftAuctionId, (pct) => {
           const overall = Math.round(((i + pct / 100) / toProcess.length) * 100);
           setUploadProgress(overall);
         });
@@ -177,6 +178,7 @@ export const PublishPage: React.FC = () => {
 
       const res = await submitVehicleAuction(
         {
+          auctionId: draftAuctionId,
           title: title.trim() || `${year} ${make} ${model}`,
           make,
           model,
@@ -204,7 +206,8 @@ export const PublishPage: React.FC = () => {
         },
         firebaseUser,
         userAccount,
-        isAdmin
+        isAdmin,
+        settings
       );
 
       setCreatedResult(res);

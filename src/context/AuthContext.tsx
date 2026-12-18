@@ -5,6 +5,7 @@ import {
   checkIsAdmin,
   ensureUserDocuments,
   getPlatformSettings,
+  isOwnerAdminUser,
 } from '../services/auctionService';
 import {
   DEFAULT_PLATFORM_SETTINGS,
@@ -17,6 +18,7 @@ interface AuthContextValue {
   firebaseUser: User | null;
   userAccount: UserAccount | null;
   isAdmin: boolean;
+  isOwnerAdmin: boolean;
   settings: PlatformSettings;
   authLoading: boolean;
   authModalOpen: boolean;
@@ -36,6 +38,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [isOwnerAdmin, setIsOwnerAdmin] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalReason, setAuthModalReason] = useState<string | null>(null);
@@ -54,8 +57,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!user) {
       setUserAccount(null);
       setIsAdmin(false);
+      setIsOwnerAdmin(false);
       return;
     }
+    const ownerFlag = isOwnerAdminUser(user);
+    setIsOwnerAdmin(ownerFlag);
     try {
       const [account, adminFlag] = await Promise.all([
         ensureUserDocuments(user),
@@ -106,6 +112,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await signOut(auth);
     setUserAccount(null);
     setIsAdmin(false);
+    setIsOwnerAdmin(false);
   }, []);
 
   const refreshAccount = useCallback(async () => {
@@ -121,6 +128,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         firebaseUser,
         userAccount,
         isAdmin,
+        isOwnerAdmin,
         settings,
         authLoading,
         authModalOpen,

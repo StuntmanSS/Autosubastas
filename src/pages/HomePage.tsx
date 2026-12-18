@@ -10,6 +10,7 @@ import {
   formatCurrencyEur,
   formatKilometers,
   getCountdown,
+  isAuctionEffectivelyEnded,
   toDate,
 } from '../lib/format';
 import { listPublicAuctions } from '../services/auctionService';
@@ -83,12 +84,12 @@ export const HomePage: React.FC = () => {
 
   const heroAuction = useMemo(() => {
     return (
-      liveAuctions.find((a) => a.featured && a.status === 'active') ||
-      liveAuctions.find((a) => a.status === 'active') ||
+      liveAuctions.find((a) => a.featured && !isAuctionEffectivelyEnded(a, nowMs)) ||
+      liveAuctions.find((a) => !isAuctionEffectivelyEnded(a, nowMs)) ||
       demoAuctions[0] ||
       catalogSource[0]
     );
-  }, [liveAuctions, demoAuctions, catalogSource]);
+  }, [liveAuctions, demoAuctions, catalogSource, nowMs]);
 
   const filteredAuctions = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -96,8 +97,9 @@ export const HomePage: React.FC = () => {
       .filter((a) => {
         if (originFilter === 'real' && a.isShowcasePreview) return false;
         if (originFilter === 'demo' && !a.isShowcasePreview) return false;
-        if (statusFilter === 'active' && a.status !== 'active') return false;
-        if (statusFilter === 'ended' && a.status === 'active') return false;
+        const effectivelyEnded = isAuctionEffectivelyEnded(a, nowMs);
+        if (statusFilter === 'active' && effectivelyEnded) return false;
+        if (statusFilter === 'ended' && !effectivelyEnded) return false;
         if (selectedCategory !== 'all' && a.category !== selectedCategory) return false;
         if (q) {
           const hay = `${a.title} ${a.make} ${a.model} ${a.location} ${a.province} ${a.year}`.toLowerCase();
@@ -119,7 +121,7 @@ export const HomePage: React.FC = () => {
         if (sortBy === 'lowest_bid') return priceA - priceB;
         return toDate(b.createdAt).getTime() - toDate(a.createdAt).getTime();
       });
-  }, [catalogSource, originFilter, searchTerm, selectedCategory, sortBy, statusFilter]);
+  }, [catalogSource, nowMs, originFilter, searchTerm, selectedCategory, sortBy, statusFilter]);
 
   const heroCountdown = heroAuction ? getCountdown(heroAuction.endsAt, nowMs) : null;
   const heroPrice = heroAuction

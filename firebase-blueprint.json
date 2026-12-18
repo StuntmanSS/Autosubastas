@@ -225,16 +225,17 @@
     },
     "AuctionMedia": {
       "title": "AuctionMedia",
-      "description": "Almacenamiento de imagen comprimida temporal mientras no esté habilitado Cloud Storage (<= 400KB por imagen).",
+      "description": "Almacenamiento de imagen comprimida en plan gratuito de Firestore (<= 450KB por imagen), vinculada al anuncio para evitar exposición antes de su publicación.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auctionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "dataUrl": { "type": "string", "minLength": 30, "maxLength": 450000 },
         "mimeType": { "type": "string", "enum": ["image/jpeg", "image/webp", "image/png"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerId", "dataUrl", "mimeType", "createdAt"]
+      "required": ["id", "ownerId", "auctionId", "dataUrl", "mimeType", "createdAt"]
     }
   },
   "firestore": {

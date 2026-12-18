@@ -26,6 +26,11 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction }) => {
   const countdown = getCountdown(auction.endsAt, nowMs);
   const priceToDisplay = auction.currentBid > 0 ? auction.currentBid : auction.startingPrice;
   const priceLabel = auction.currentBid > 0 ? 'Puja actual' : 'Precio de salida';
+  const reserveLabel = auction.hasReserve
+    ? auction.reserveMet
+      ? 'Reserva alcanzada'
+      : 'Con reserva'
+    : 'Sin reserva';
 
   return (
     <Link
@@ -41,15 +46,13 @@ export const AuctionCard: React.FC<AuctionCardProps> = ({ auction }) => {
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/70 via-black/25 to-transparent" />
         <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between gap-2 text-white">
           <span className="text-xs font-medium tracking-wide">
-            {auction.isShowcasePreview
-              ? `Ejemplo ficticio · ${auction.hasReserve ? 'Con reserva' : 'Sin reserva'}`
-              : auction.hasReserve
-                ? 'Con reserva'
-                : 'Sin reserva'}
+            {auction.isShowcasePreview ? `Ejemplo ficticio · ${reserveLabel}` : reserveLabel}
           </span>
           <span className="font-mono text-xs tabular-nums font-medium">
             {auction.status === 'active'
-              ? countdown.compact
+              ? countdown.expired
+                ? 'Plazo finalizado'
+                : countdown.compact
               : STATUS_LABELS[auction.status]}
           </span>
         </div>

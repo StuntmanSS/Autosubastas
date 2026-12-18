@@ -5,11 +5,13 @@ import { useAuth } from '../context/AuthContext';
 import { FIREBASE_RUNTIME_CONFIG } from '../lib/firebase';
 import { getActiveMediaProvider } from '../services/mediaService';
 import {
-  STATUS_LABELS,
   formatCurrencyEur,
   formatDateTimeEs,
+  getEffectiveStatusLabel,
+  toDate,
 } from '../lib/format';
 import {
+  finalizeExpiredAuction,
   getAuctionPrivateDetails,
   grantAdminRole,
   loadAdminDashboardData,
@@ -23,6 +25,7 @@ import {
 } from '../services/auctionService';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
+  VALIDATION_LIMITS,
   type Auction,
   type AuctionPrivateDetails,
   type PlatformSettings,
@@ -31,7 +34,8 @@ import {
 type AdminTab = 'auctions' | 'users' | 'settings' | 'audit';
 
 export const AdminPage: React.FC = () => {
-  const { authReady, firebaseUser, userAccount, isAdmin, refreshSettings } = useAuth();
+  const { authReady, firebaseUser, userAccount, isAdmin, isOwnerAdmin, refreshSettings } =
+    useAuth();
   const [tab, setTab] = useState<AdminTab>('auctions');
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -131,6 +135,26 @@ export const AdminPage: React.FC = () => {
       await loadAll();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'No se pudo completar la moderación.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleFinalizeExpired = async (auction: Auction) => {
+    setFeedback(null);
+    setBusyId(auction.id);
+    try {
+      const finalStatus = await finalizeExpiredAuction(auction.id);
+      setFeedback(
+        finalStatus
+          ? `Subasta "${auction.title}" cerrada en servidor con estado: ${
+              finalStatus === 'ended_sold' ? 'Adjudicada' : 'Finalizada sin adjudicación'
+            }.`
+          : `No se pudo confirmar el cierre de "${auction.title}". Comprueba que el plazo haya vencido.`
+      );
+      await loadAll();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'No se pudo cerrar la subasta vencida.');
     } finally {
       setBusyId(null);
     }
@@ -323,14 +347,30 @@ export const AdminPage: React.FC = () => {
                 ) : (
                   filteredAuctions.map((lot) => {
                     const priv = privateMap[lot.id];
+                    const isExpiredActive =
+                      lot.status === 'active' && toDate(lot.endsAt).getTime() <= Date.now();
                     return (
                       <div key={lot.id} className="p-5 space-y-4">
                         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                           <div>
                             <div className="flex items-center flex-wrap gap-2 text-xs text-[#555D66]">
                               <span className="font-semibold text-[#111315]">
-                                {STATUS_LABELS[lot.status]}
+                                {getEffectiveStatusLabel(lot)}
                               </span>
+                              {lot.hasReserve && (
+                                <>
+                                  <span>·</span>
+                                  <span
+                                    className={
+                                      lot.reserveMet
+                                        ? 'font-medium text-[#166534]'
+                                        : 'text-[#6B7280]'
+                                    }
+                                  >
+                                    {lot.reserveMet ? 'Reserva alcanzada' : 'Reserva pendiente'}
+                                  </span>
+                                </>
+                              )}
                               <span>·</span>
                               <span>Vendedor: {lot.sellerName}</span>
                               <span>·</span>
@@ -381,32 +421,42 @@ export const AdminPage: React.FC = () => {
 
                             {lot.status === 'active' && (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    await updateAuctionAdminFlags({
-                                      auctionId: lot.id,
-                                      featured: !lot.featured,
-                                    });
-                                    await loadAll();
-                                  }}
-                                  className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315]"
-                                >
-                                  {lot.featured ? 'Quitar destacado' : 'Destacar'}
-                                </button>
-                                {lot.hasReserve && !lot.reserveMet && (
+                                {!isExpiredActive && (
                                   <button
                                     type="button"
+                                    disabled={busyId === lot.id}
                                     onClick={async () => {
-                                      await updateAuctionAdminFlags({
-                                        auctionId: lot.id,
-                                        reserveMet: true,
-                                      });
-                                      await loadAll();
+                                      setBusyId(lot.id);
+                                      setFeedback(null);
+                                      try {
+                                        await updateAuctionAdminFlags({
+                                          auctionId: lot.id,
+                                          featured: !lot.featured,
+                                        });
+                                        await loadAll();
+                                      } catch (err) {
+                                        setFeedback(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'No se pudo actualizar el estado destacado.'
+                                        );
+                                      } finally {
+                                        setBusyId(null);
+                                      }
                                     }}
                                     className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315]"
                                   >
-                                    Marcar reserva alcanzada
+                                    {lot.featured ? 'Quitar destacado' : 'Destacar'}
+                                  </button>
+                                )}
+                                {isExpiredActive && (
+                                  <button
+                                    type="button"
+                                    disabled={busyId === lot.id}
+                                    onClick={() => void handleFinalizeExpired(lot)}
+                                    className="rounded-lg bg-[#111315] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#272B30]"
+                                  >
+                                    Cerrar subasta vencida
                                   </button>
                                 )}
                                 <button
@@ -447,7 +497,11 @@ export const AdminPage: React.FC = () => {
                               </span>
                               <span className="mt-0.5 block font-mono font-semibold text-[#111315]">
                                 {priv.reservePrice > 0
-                                  ? formatCurrencyEur(priv.reservePrice)
+                                  ? `${formatCurrencyEur(priv.reservePrice)} (${
+                                      lot.currentBid >= priv.reservePrice
+                                        ? 'Alcanzada'
+                                        : 'No alcanzada'
+                                    })`
                                   : 'Sin reserva'}
                               </span>
                             </div>
@@ -487,16 +541,25 @@ export const AdminPage: React.FC = () => {
                   Seguridad del rol de administrador
                 </h2>
                 <p className="mt-1 text-xs text-[#555D66]">
-                  El propietario inicial ({BOOTSTRAPPED_ADMIN_EMAIL}) está verificado en las reglas
-                  de servidor. Ningún usuario puede modificar su propio rol desde su perfil.
+                  Únicamente el administrador propietario verificado ({BOOTSTRAPPED_ADMIN_EMAIL})
+                  puede conceder o revocar permisos de administrador en Firestore. Los
+                  administradores delegados pueden moderar subastas y gestionar cuentas estándar,
+                  pero no elevar ni revocar administradores.
                 </p>
+                {!isOwnerAdmin && (
+                  <p className="mt-2 text-xs font-medium text-[#92400E]">
+                    Sesión iniciada como administrador delegado: los controles de concesión y
+                    revocación de administradores están reservados exclusivamente al propietario.
+                  </p>
+                )}
               </div>
 
               <div className="rounded-xl bg-white border border-[#E4E6E8] divide-y divide-[#ECEEEB]">
                 {(data?.users || []).map((u) => {
+                  const isOwnerRow =
+                    u.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
                   const isOtherAdmin =
-                    u.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() ||
-                    Boolean(data?.admins.some((a) => a.uid === u.uid));
+                    isOwnerRow || Boolean(data?.admins.some((a) => a.uid === u.uid));
                   const isSelf = u.uid === firebaseUser.uid;
                   return (
                     <div
@@ -511,27 +574,44 @@ export const AdminPage: React.FC = () => {
                         <p className="text-xs text-[#555D66] mt-0.5">
                           Estado: {u.status === 'active' ? 'Activo' : 'Suspendido'} · Cuenta:{' '}
                           {u.accountType === 'pro' ? 'Profesional' : 'Estándar'} · Rol:{' '}
-                          {isOtherAdmin ? 'Administrador' : 'Usuario registrado'}
+                          {isOwnerRow
+                            ? 'Administrador propietario'
+                            : isOtherAdmin
+                              ? 'Administrador delegado'
+                              : 'Usuario registrado'}
                         </p>
                       </div>
 
-                      {!isSelf && (
+                      {!isSelf && !isOwnerRow && (
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
+                            disabled={busyId === u.uid}
                             onClick={async () => {
-                              await updateUserByAdmin({
-                                targetUser: u,
-                                status: u.status === 'active' ? 'suspended' : 'active',
-                                accountType: u.accountType,
-                                suspendedReason:
-                                  u.status === 'active'
-                                    ? 'Suspendido preventivamente por administración.'
-                                    : '',
-                                adminUser: firebaseUser,
-                                adminName,
-                              });
-                              await loadAll();
+                              setBusyId(u.uid);
+                              setFeedback(null);
+                              try {
+                                await updateUserByAdmin({
+                                  targetUser: u,
+                                  status: u.status === 'active' ? 'suspended' : 'active',
+                                  accountType: u.accountType,
+                                  suspendedReason:
+                                    u.status === 'active'
+                                      ? 'Suspendido preventivamente por administración.'
+                                      : '',
+                                  adminUser: firebaseUser,
+                                  adminName,
+                                });
+                                await loadAll();
+                              } catch (err) {
+                                setFeedback(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'No se pudo actualizar el estado del usuario.'
+                                );
+                              } finally {
+                                setBusyId(null);
+                              }
                             }}
                             className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
                               u.status === 'active'
@@ -542,34 +622,68 @@ export const AdminPage: React.FC = () => {
                             {u.status === 'active' ? 'Suspender usuario' : 'Reactivar usuario'}
                           </button>
 
-                          {!isOtherAdmin ? (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await grantAdminRole({
-                                  targetUid: u.uid,
-                                  targetEmail: u.email,
-                                  adminUser: firebaseUser,
-                                  adminName,
-                                });
-                                await loadAll();
-                              }}
-                              className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315]"
-                            >
-                              Conceder admin
-                            </button>
-                          ) : u.email.toLowerCase() !== BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() ? (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await revokeAdminRole(u.uid);
-                                await loadAll();
-                              }}
-                              className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#555D66]"
-                            >
-                              Revocar admin
-                            </button>
-                          ) : null}
+                          {isOwnerAdmin &&
+                            (!isOtherAdmin ? (
+                              <button
+                                type="button"
+                                disabled={busyId === u.uid}
+                                onClick={async () => {
+                                  setBusyId(u.uid);
+                                  setFeedback(null);
+                                  try {
+                                    await grantAdminRole({
+                                      targetUid: u.uid,
+                                      targetEmail: u.email,
+                                      adminUser: firebaseUser,
+                                      adminName,
+                                    });
+                                    setFeedback(`Permisos de administrador delegados a ${u.email}.`);
+                                    await loadAll();
+                                  } catch (err) {
+                                    setFeedback(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'No se pudo conceder el rol de administrador.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#111315]"
+                              >
+                                Conceder admin
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyId === u.uid}
+                                onClick={async () => {
+                                  setBusyId(u.uid);
+                                  setFeedback(null);
+                                  try {
+                                    await revokeAdminRole({
+                                      targetUid: u.uid,
+                                      targetEmail: u.email,
+                                      adminUser: firebaseUser,
+                                      adminName,
+                                    });
+                                    setFeedback(`Permisos de administrador revocados a ${u.email}.`);
+                                    await loadAll();
+                                  } catch (err) {
+                                    setFeedback(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'No se pudo revocar el rol de administrador.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="rounded-lg border border-[#D4D7DC] px-3 py-1.5 text-xs font-medium text-[#555D66]"
+                              >
+                                Revocar admin
+                              </button>
+                            ))}
                         </div>
                       )}
                     </div>
@@ -651,7 +765,7 @@ export const AdminPage: React.FC = () => {
                     <input
                       type="number"
                       min={0}
-                      max={600}
+                      max={VALIDATION_LIMITS.ANTI_SNIPING_WINDOW_MAX}
                       value={settingsDraft.antiSnipingWindowSeconds}
                       onChange={(e) =>
                         setSettingsDraft({
@@ -669,7 +783,7 @@ export const AdminPage: React.FC = () => {
                     <input
                       type="number"
                       min={0}
-                      max={180}
+                      max={VALIDATION_LIMITS.ANTI_SNIPING_EXTENSION_MAX}
                       value={settingsDraft.antiSnipingExtensionSeconds}
                       onChange={(e) =>
                         setSettingsDraft({
