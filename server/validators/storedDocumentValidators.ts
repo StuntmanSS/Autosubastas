@@ -619,6 +619,7 @@ export function validateStoredAuctionForApproval(
 
 /**
  * Validación integral de un borrador existente antes de editarlo (`4a`) o enviarlo (`4b`) (ADV-05).
+ * Valida y preserva `sellerName` sin regenerarlo a partir del perfil actual del usuario.
  */
 export function validateStoredDraftIntegrity(
   data: unknown,
@@ -635,11 +636,30 @@ export function validateStoredDraftIntegrity(
   if (data.id !== auctionId || !isValidSlug(data.slug)) {
     return { ok: false, reason: 'La identidad del borrador (id/slug) no es válida.' };
   }
-  if (data.sellerId !== expectedSellerId) {
-    return { ok: false, reason: 'Solo el vendedor propietario puede modificar este borrador.' };
+  if (
+    !isValidId(data.sellerId) ||
+    SYNTHETIC_SELLER_IDS.has(data.sellerId) ||
+    data.sellerId !== expectedSellerId
+  ) {
+    return { ok: false, reason: 'Solo el vendedor propietario real puede modificar este borrador.' };
+  }
+  if (
+    !isUtf16StringInRange(
+      data.sellerName,
+      SERVER_LIMITS.AUCTION_SELLER_NAME_MIN,
+      SERVER_LIMITS.AUCTION_SELLER_NAME_MAX
+    )
+  ) {
+    return {
+      ok: false,
+      reason: 'El campo sellerName del borrador almacenado está ausente o corrupto.',
+    };
   }
   if (data.status !== 'draft') {
     return { ok: false, reason: 'Este anuncio ya no está en estado borrador.' };
+  }
+  if (typeof data.hasReserve !== 'boolean') {
+    return { ok: false, reason: 'El indicador hasReserve del borrador no es booleano.' };
   }
   if ('cancelReason' in data || 'maxEndsAt' in data || 'sellerDeclarationAt' in data) {
     return { ok: false, reason: 'El borrador contiene campos incompatibles con el estado draft.' };
@@ -647,8 +667,22 @@ export function validateStoredDraftIntegrity(
   if (data.sellerDeclarationAccepted !== false || data.sellerDeclarationUserId !== '') {
     return { ok: false, reason: 'El borrador tiene estado de declaración corrupto.' };
   }
-  if (!isFirestoreTimestamp(data.createdAt)) {
-    return { ok: false, reason: 'El campo createdAt del borrador no es un Timestamp válido.' };
+  if (
+    !isFirestoreTimestamp(data.createdAt) ||
+    !isFirestoreTimestamp(data.updatedAt) ||
+    !isFirestoreTimestamp(data.startsAt) ||
+    !isFirestoreTimestamp(data.endsAt)
+  ) {
+    return {
+      ok: false,
+      reason: 'Las marcas temporales obligatorias del borrador (createdAt/updatedAt/startsAt/endsAt) no son válidas.',
+    };
+  }
+  if (data.endsAt.toMillis() <= data.startsAt.toMillis()) {
+    return {
+      ok: false,
+      reason: 'La ventana temporal del borrador almacenado es incoherente (endsAt <= startsAt).',
+    };
   }
 
   const bidState = validateInitialAuctionBidState(data);

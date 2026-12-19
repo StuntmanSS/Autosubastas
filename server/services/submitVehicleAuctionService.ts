@@ -195,12 +195,20 @@ export async function createAndSubmitAuction(params: {
       prevRef ? tx.get(prevRef) : Promise.resolve(null),
     ]);
 
-    const replay = resolveIdempotencyReplay<SubmitAuctionResultBody>(idemSnap, {
+    const serverNow = Timestamp.now();
+    const idemResolution = resolveIdempotencyReplay<SubmitAuctionResultBody>(idemSnap, {
       actorUid: actor.uid,
       operation: 'create_submit',
       requestHash,
+      now: serverNow,
     });
-    if (replay) return replay;
+    if (idemResolution.kind === 'replay') {
+      return {
+        replayed: true,
+        statusCode: idemResolution.statusCode,
+        body: idemResolution.body,
+      };
+    }
 
     // 2. Validación de identidad, cuenta activa, admin real y precondiciones
     const activeUser = assertActiveUserAccountFromSnap(userSnap, actor);
@@ -263,7 +271,6 @@ export async function createAndSubmitAuction(params: {
     }
 
     // 3. Construcción autoritativa del servidor (Rutas B y C)
-    const serverNow = Timestamp.now();
     const endsAt = Timestamp.fromMillis(
       serverNow.toMillis() + payload.durationDays * 24 * 3600 * 1000
     );
@@ -428,6 +435,7 @@ export async function createAndSubmitAuction(params: {
         responseBody,
         auctionId,
         serverNow,
+        writeMode: idemResolution.kind,
       });
     }
 
@@ -510,12 +518,20 @@ export async function submitExistingDraftAuction(params: {
         : null;
     const prevSnap = prevRef ? await tx.get(prevRef) : null;
 
-    const replay = resolveIdempotencyReplay<SubmitAuctionResultBody>(idemSnap, {
+    const serverNow = Timestamp.now();
+    const idemResolution = resolveIdempotencyReplay<SubmitAuctionResultBody>(idemSnap, {
       actorUid: actor.uid,
       operation: 'update_submit',
       requestHash,
+      now: serverNow,
     });
-    if (replay) return replay;
+    if (idemResolution.kind === 'replay') {
+      return {
+        replayed: true,
+        statusCode: idemResolution.statusCode,
+        body: idemResolution.body,
+      };
+    }
 
     // 2. Validación de cuenta activa, admin real, propiedad e integridad del borrador
     const activeUser = assertActiveUserAccountFromSnap(userSnap, actor);
@@ -634,7 +650,6 @@ export async function submitExistingDraftAuction(params: {
     }
 
     // 3. Escritura atómica (Acción 4b)
-    const serverNow = Timestamp.now();
     const endsAt = Timestamp.fromMillis(
       serverNow.toMillis() + payload.durationDays * 24 * 3600 * 1000
     );
@@ -772,6 +787,7 @@ export async function submitExistingDraftAuction(params: {
         responseBody,
         auctionId,
         serverNow,
+        writeMode: idemResolution.kind,
       });
     }
 

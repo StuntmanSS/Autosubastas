@@ -20,6 +20,80 @@ export interface OperationRecoveryResult {
 
 const VALID_RECOVERY_OPS = new Set<string>(['draft', 'submit', 'approve', 'reject', 'cancel']);
 
+type AuditedRecoveryOp = Exclude<RecoverableOperation, 'draft'>;
+
+interface AuditRecoveryContract {
+  buildLogId: (auctionId: string) => string;
+  action: 'auction_submitted' | 'auction_approve' | 'auction_reject' | 'auction_cancel';
+  allowedActorRoles: ReadonlySet<'user' | 'admin'>;
+  targetType: 'auction';
+}
+
+/**
+ * Contratos literales de auditoría contrastados 1:1 con:
+ * - server/services/submitVehicleAuctionService.ts (log_sub_{auctionId}, action: 'auction_submitted', actorRole: 'admin' | 'user')
+ * - server/services/moderateAuctionService.ts (log_{approve|reject|cancel}_{auctionId}, action: 'auction_{approve|reject|cancel}', actorRole: 'admin')
+ */
+const RECOVERY_AUDIT_CONTRACT: Record<AuditedRecoveryOp, AuditRecoveryContract> = {
+  submit: {
+    buildLogId: (auctionId) => `log_sub_${auctionId}`,
+    action: 'auction_submitted',
+    allowedActorRoles: new Set(['user', 'admin']),
+    targetType: 'auction',
+  },
+  approve: {
+    buildLogId: (auctionId) => `log_approve_${auctionId}`,
+    action: 'auction_approve',
+    allowedActorRoles: new Set(['admin']),
+    targetType: 'auction',
+  },
+  reject: {
+    buildLogId: (auctionId) => `log_reject_${auctionId}`,
+    action: 'auction_reject',
+    allowedActorRoles: new Set(['admin']),
+    targetType: 'auction',
+  },
+  cancel: {
+    buildLogId: (auctionId) => `log_cancel_${auctionId}`,
+    action: 'auction_cancel',
+    allowedActorRoles: new Set(['admin']),
+    targetType: 'auction',
+  },
+};
+
+function matchesRecoveryAuditLog(params: {
+  auditData: unknown;
+  op: AuditedRecoveryOp;
+  auctionId: string;
+  actorUid: string;
+}): boolean {
+  const { auditData, op, auctionId, actorUid } = params;
+  if (!isRecord(auditData)) return false;
+
+  const contract = RECOVERY_AUDIT_CONTRACT[op];
+  const expectedLogId = contract.buildLogId(auctionId);
+
+  return (
+    auditData.id === expectedLogId &&
+    auditData.actorId === actorUid &&
+    typeof auditData.actorRole === 'string' &&
+    contract.allowedActorRoles.has(auditData.actorRole as 'user' | 'admin') &&
+    auditData.action === contract.action &&
+    auditData.targetType === contract.targetType &&
+    auditData.targetId === auctionId
+  );
+}
+
+function matchesApprovedSnapshotAttribution(params: {
+  snapshotData: unknown;
+  auctionId: string;
+  actorUid: string;
+}): boolean {
+  const { snapshotData, auctionId, actorUid } = params;
+  if (!isRecord(snapshotData)) return false;
+  return snapshotData.auctionId === auctionId && snapshotData.approvedBy === actorUid;
+}
+
 export function parseRecoverableOperation(raw: unknown): RecoverableOperation {
   if (typeof raw !== 'string' || !VALID_RECOVERY_OPS.has(raw)) {
     throw new HttpError({
@@ -35,7 +109,7 @@ export function parseRecoverableOperation(raw: unknown): RecoverableOperation {
 /**
  * Permite al frontend recuperar el resultado de una operación ya confirmada en Firestore
  * por `auctionId` estable cuando se perdió la cabecera `Idempotency-Key` (p. ej. recarga o cierre de pestaña).
- * Verifica siempre identidad, permisos, propiedad e integridad completa de los documentos.
+ * Verifica siempre identidad, permisos, propiedad, atribución exacta del auditLog e integridad completa de los documentos.
  */
 export async function recoverCommittedOperation(params: {
   db: Firestore;
@@ -61,7 +135,7 @@ export async function recoverCommittedOperation(params: {
   const snapshotRef = auctionRef.collection('snapshots').doc('approved');
 
   if (op === 'draft' || op === 'submit') {
-    const auditLogRef = db.collection('auditLogs').doc(`log_sub_${auctionId}`);
+    const auditLogRef = db.collection('auditLogs').doc(RECOVERY_AUDIT_CONTRACT.submit.buildLogId(auctionId));
     const [userSnap, auctionSnap, privateSnap, snapshotSnap, auditLogSnap] = await Promise.all([
       userRef.get(),
       auctionRef.get(),
@@ -115,16 +189,29 @@ export async function recoverCommittedOperation(params: {
     }
 
     // op === 'submit'
+    // Recuperación de un envío ya confirmado por este mismo actor.uid:
+    // no exige conservar el rol administrativo que tuviera en el momento del submit.
     const validSubmittedStatus =
       auction.status === 'pending_review' || auction.status === 'active';
     const auditData = auditLogSnap?.exists ? auditLogSnap.data() : null;
-    const auditValid =
-      isRecord(auditData) &&
-      auditData.actorId === actor.uid &&
-      auditData.action === 'auction_submitted' &&
-      auditData.targetId === auctionId;
+    const auditValid = matchesRecoveryAuditLog({
+      auditData,
+      op: 'submit',
+      auctionId,
+      actorUid: actor.uid,
+    });
     const snapshotValid =
-      auction.status === 'pending_review' || Boolean(snapshotSnap && snapshotSnap.exists);
+      auction.status === 'pending_review'
+        ? true
+        : Boolean(
+            snapshotSnap &&
+              snapshotSnap.exists &&
+              matchesApprovedSnapshotAttribution({
+                snapshotData: snapshotSnap.data(),
+                auctionId,
+                actorUid: actor.uid,
+              })
+          );
 
     if (validSubmittedStatus && auditValid && snapshotValid) {
       return {
@@ -142,7 +229,7 @@ export async function recoverCommittedOperation(params: {
   // Operaciones administrativas: approve | reject | cancel
   const expectedStatus =
     op === 'approve' ? 'active' : op === 'reject' ? 'rejected' : 'cancelled';
-  const auditLogRef = db.collection('auditLogs').doc(`log_${op}_${auctionId}`);
+  const auditLogRef = db.collection('auditLogs').doc(RECOVERY_AUDIT_CONTRACT[op].buildLogId(auctionId));
 
   const [userSnap, adminSnap, auctionSnap, snapshotSnap, auditLogSnap] = await Promise.all([
     userRef.get(),
@@ -164,9 +251,24 @@ export async function recoverCommittedOperation(params: {
   }
 
   const statusMatches = auction.status === expectedStatus;
-  const auditMatches =
-    auditData.action === `auction_${op}` && auditData.targetId === auctionId;
-  const snapshotMatches = op !== 'approve' || Boolean(snapshotSnap && snapshotSnap.exists);
+  const auditMatches = matchesRecoveryAuditLog({
+    auditData,
+    op,
+    auctionId,
+    actorUid: actor.uid,
+  });
+  const snapshotMatches =
+    op !== 'approve'
+      ? true
+      : Boolean(
+          snapshotSnap &&
+            snapshotSnap.exists &&
+            matchesApprovedSnapshotAttribution({
+              snapshotData: snapshotSnap.data(),
+              auctionId,
+              actorUid: actor.uid,
+            })
+        );
 
   if (statusMatches && auditMatches && snapshotMatches) {
     return {

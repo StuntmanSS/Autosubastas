@@ -22,6 +22,7 @@ import { SHOWCASE_AUCTIONS } from '../data/showcaseCatalog';
 import {
   db,
   FIREBASE_RUNTIME_CONFIG,
+  getOptionalAppCheckToken,
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase';
@@ -885,62 +886,142 @@ interface OperationRecoveryResponse {
   status?: string;
 }
 
-async function fetchBackendOperationRecovery(params: {
-  user: User;
-  auctionId: string;
-  op: 'draft' | 'submit' | 'approve' | 'reject' | 'cancel';
-}): Promise<OperationRecoveryResponse | null> {
-  try {
-    const token = await params.user.getIdToken();
-    const baseUrl = resolveBackendApiBaseUrl();
-    const response = await fetch(
-      `${baseUrl}/api/auctions/${encodeURIComponent(params.auctionId)}/operation-state?op=${encodeURIComponent(params.op)}`,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      }
-    );
-    if (!response.ok) return null;
-    const data = (await response.json()) as OperationRecoveryResponse;
-    return data && data.recovered === true ? data : null;
-  } catch {
-    return null;
-  }
+export interface SelectiveBackendTransportDeps {
+  fetchImpl?: typeof fetch;
+  getAppCheckToken?: (forceRefresh?: boolean) => Promise<string | null>;
 }
 
-async function callSelectiveBackendWithIdempotency<T>(params: {
+export function buildSelectiveBackendHeaders(params: {
+  idToken: string;
+  appCheckToken?: string | null;
+  idempotencyKey?: string;
+  includeJsonContentType?: boolean;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${params.idToken}`,
+  };
+  if (params.includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (params.idempotencyKey) {
+    headers['Idempotency-Key'] = params.idempotencyKey;
+  }
+  const cleanedAppCheck = (params.appCheckToken || '').trim();
+  if (cleanedAppCheck) {
+    headers['X-Firebase-AppCheck'] = cleanedAppCheck;
+  }
+  return headers;
+}
+
+export async function fetchBackendOperationRecovery(params: {
+  user: Pick<User, 'getIdToken'>;
+  auctionId: string;
+  op: 'draft' | 'submit' | 'approve' | 'reject' | 'cancel';
+  deps?: SelectiveBackendTransportDeps;
+}): Promise<OperationRecoveryResponse | null> {
+  const fetchImpl = params.deps?.fetchImpl ?? fetch;
+  const getAppCheckToken = params.deps?.getAppCheckToken ?? getOptionalAppCheckToken;
+  const baseUrl = resolveBackendApiBaseUrl();
+  const url = `${baseUrl}/api/auctions/${encodeURIComponent(params.auctionId)}/operation-state?op=${encodeURIComponent(params.op)}`;
+
+  let refreshedAuthOnce = false;
+  let refreshedAppCheckOnce = false;
+  let forceRefreshAuth = false;
+  let forceRefreshAppCheck = false;
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const idToken = await params.user.getIdToken(forceRefreshAuth);
+      const appCheckToken = await getAppCheckToken(forceRefreshAppCheck);
+      forceRefreshAuth = false;
+      forceRefreshAppCheck = false;
+
+      const response = await fetchImpl(url, {
+        method: 'GET',
+        headers: buildSelectiveBackendHeaders({
+          idToken,
+          appCheckToken,
+        }),
+      });
+
+      if (response.ok) {
+        const data = (await response.json()) as OperationRecoveryResponse;
+        return data && data.recovered === true ? data : null;
+      }
+
+      let errPayload: BackendErrorPayload = {};
+      try {
+        const parsed = await response.json();
+        if (parsed && typeof parsed === 'object') {
+          errPayload = parsed as BackendErrorPayload;
+        }
+      } catch {
+        errPayload = {};
+      }
+
+      if (response.status === 401 && errPayload.code === 'APP_CHECK_FAILED' && !refreshedAppCheckOnce) {
+        refreshedAppCheckOnce = true;
+        forceRefreshAppCheck = true;
+        continue;
+      }
+
+      if (response.status === 401 && errPayload.code === 'AUTH_INVALID' && !refreshedAuthOnce) {
+        refreshedAuthOnce = true;
+        forceRefreshAuth = true;
+        continue;
+      }
+
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export async function callSelectiveBackendWithIdempotency<T>(params: {
   method: 'POST' | 'PUT';
   path: string;
   body: Record<string, unknown>;
-  user: User;
+  user: Pick<User, 'getIdToken'>;
   operationFingerprint: string;
   recovery?: {
     auctionId: string;
     op: 'draft' | 'submit' | 'approve' | 'reject' | 'cancel';
     mapRecovered: (rec: OperationRecoveryResponse) => T | null;
   };
+  deps?: SelectiveBackendTransportDeps;
 }): Promise<T> {
-  const { method, path, body, user, operationFingerprint, recovery } = params;
+  const { method, path, body, user, operationFingerprint, recovery, deps } = params;
+  const fetchImpl = deps?.fetchImpl ?? fetch;
+  const getAppCheckToken = deps?.getAppCheckToken ?? getOptionalAppCheckToken;
   const baseUrl = resolveBackendApiBaseUrl();
   const url = `${baseUrl}${path}`;
   const idempotencyKey = getOrCreateOperationIdempotencyKey(operationFingerprint);
   const serializedBody = JSON.stringify(body);
   const maxAttempts = 3;
   let refreshedTokenOnce = false;
+  let refreshedAppCheckOnce = false;
+  let forceRefreshAuth = false;
+  let forceRefreshAppCheck = false;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let response: Response;
     try {
-      const idToken = await user.getIdToken(refreshedTokenOnce);
-      response = await fetch(url, {
+      const idToken = await user.getIdToken(forceRefreshAuth);
+      const appCheckToken = await getAppCheckToken(forceRefreshAppCheck);
+      forceRefreshAuth = false;
+      forceRefreshAppCheck = false;
+
+      response = await fetchImpl(url, {
         method,
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
-        },
+        headers: buildSelectiveBackendHeaders({
+          idToken,
+          appCheckToken,
+          idempotencyKey,
+          includeJsonContentType: true,
+        }),
         body: serializedBody,
       });
     } catch {
@@ -953,6 +1034,7 @@ async function callSelectiveBackendWithIdempotency<T>(params: {
           user,
           auctionId: recovery.auctionId,
           op: recovery.op,
+          deps,
         });
         if (recovered) {
           const mapped = recovery.mapRecovered(recovered);
@@ -984,9 +1066,19 @@ async function callSelectiveBackendWithIdempotency<T>(params: {
     const errorMessage =
       errPayload.error || `Error del servidor (HTTP ${response.status}) al procesar la operación.`;
 
-    // Si el token expiró justo en vuelo, refrescamos una vez con la misma Idempotency-Key
+    // Reintento único ante APP_CHECK_FAILED refrescando token y conservando la misma Idempotency-Key
+    if (response.status === 401 && errorCode === 'APP_CHECK_FAILED' && !refreshedAppCheckOnce) {
+      refreshedAppCheckOnce = true;
+      forceRefreshAppCheck = true;
+      attempt -= 1;
+      continue;
+    }
+
+    // Si el ID token expiró justo en vuelo, refrescamos una vez con la misma Idempotency-Key
     if (response.status === 401 && errorCode === 'AUTH_INVALID' && !refreshedTokenOnce) {
       refreshedTokenOnce = true;
+      forceRefreshAuth = true;
+      attempt -= 1;
       continue;
     }
 
@@ -1021,6 +1113,7 @@ async function callSelectiveBackendWithIdempotency<T>(params: {
         user,
         auctionId: recovery.auctionId,
         op: recovery.op,
+        deps,
       });
       if (recovered) {
         const mapped = recovery.mapRecovered(recovered);
@@ -1031,8 +1124,14 @@ async function callSelectiveBackendWithIdempotency<T>(params: {
       }
     }
 
-    // Errores definitivos 4xx (no reintentables) liberan la clave de idempotencia
-    if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+    // Errores definitivos 4xx (no reintentables) liberan la clave de idempotencia,
+    // excepto 429 y 401 APP_CHECK_FAILED (conserva clave para reintento seguro)
+    if (
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 429 &&
+      !(response.status === 401 && errorCode === 'APP_CHECK_FAILED')
+    ) {
       clearOperationIdempotencyKey(operationFingerprint);
     }
 

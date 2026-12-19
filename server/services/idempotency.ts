@@ -7,7 +7,11 @@ import {
   type Transaction,
 } from 'firebase-admin/firestore';
 import { HttpError } from '../errors.ts';
-import { isRecord, isValidIdempotencyKey } from '../validators/utf16Validators.ts';
+import {
+  isFirestoreTimestamp,
+  isRecord,
+  isValidIdempotencyKey,
+} from '../validators/utf16Validators.ts';
 
 export type IdempotencyOperation =
   | 'create_draft'
@@ -36,13 +40,20 @@ export interface IdempotencyReplayResult<T extends Record<string, unknown>> {
   body: T;
 }
 
+export type IdempotencyWriteMode = 'create_new' | 'overwrite_expired';
+
+export type IdempotencyResolution<T extends Record<string, unknown>> =
+  | ({ kind: 'replay' } & IdempotencyReplayResult<T>)
+  | { kind: 'create_new' }
+  | { kind: 'overwrite_expired' };
+
 export interface ServiceMutationResult<T extends Record<string, unknown>> {
   replayed: boolean;
   statusCode: number;
   body: T;
 }
 
-const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 function canonicalizeValue(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
@@ -112,16 +123,24 @@ export function getIdempotencyDocRef(
   };
 }
 
+/**
+ * Resuelve el estado lógico de una clave de idempotencia dentro de la misma transacción Firestore:
+ * - Inexistente -> `create_new` (se escribirá con `tx.create()`).
+ * - Caducado (`expiresAt <= now`, o legacy sin `expiresAt` con `createdAt + 24h <= now`) -> `overwrite_expired` (`tx.set()`).
+ * - Corrupto (no es registro, `expiresAt` no-Timestamp, o ausentes tanto `expiresAt` como `createdAt` Timestamp) -> fail-closed 409.
+ * - Vigente -> `replay` si coinciden actorUid/operation/requestHash y la respuesta es válida; 409 en caso contrario.
+ */
 export function resolveIdempotencyReplay<T extends Record<string, unknown>>(
   snap: DocumentSnapshot | null,
   expected: {
     actorUid: string;
     operation: IdempotencyOperation;
     requestHash: string;
+    now: Timestamp;
   }
-): IdempotencyReplayResult<T> | null {
+): IdempotencyResolution<T> {
   if (!snap || !snap.exists) {
-    return null;
+    return { kind: 'create_new' };
   }
 
   const data = snap.data();
@@ -129,9 +148,39 @@ export function resolveIdempotencyReplay<T extends Record<string, unknown>>(
     throw new HttpError({
       statusCode: 409,
       code: 'IDEMPOTENCY_KEY_CONFLICT',
-      message: 'La clave de idempotencia ya existe con un estado incompatible.',
+      message: 'La clave de idempotencia ya existe con un estado corrupto o incompatible.',
       retryable: false,
     });
+  }
+
+  const nowMs = expected.now.toMillis();
+  const hasExpiresAtKey = 'expiresAt' in data && data.expiresAt !== undefined;
+
+  let effectiveExpiresAtMs: number;
+  if (hasExpiresAtKey) {
+    if (!isFirestoreTimestamp(data.expiresAt)) {
+      throw new HttpError({
+        statusCode: 409,
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+        message: 'La clave de idempotencia contiene una fecha de caducidad corrupta.',
+        retryable: false,
+      });
+    }
+    effectiveExpiresAtMs = data.expiresAt.toMillis();
+  } else if (isFirestoreTimestamp(data.createdAt)) {
+    // Registro legacy sin campo expiresAt: caducidad lógica a 24h desde createdAt
+    effectiveExpiresAtMs = data.createdAt.toMillis() + IDEMPOTENCY_TTL_MS;
+  } else {
+    throw new HttpError({
+      statusCode: 409,
+      code: 'IDEMPOTENCY_KEY_CONFLICT',
+      message: 'La clave de idempotencia carece de marcas temporales válidas y no puede reutilizarse.',
+      retryable: false,
+    });
+  }
+
+  if (effectiveExpiresAtMs <= nowMs) {
+    return { kind: 'overwrite_expired' };
   }
 
   if (
@@ -139,6 +188,9 @@ export function resolveIdempotencyReplay<T extends Record<string, unknown>>(
     data.operation !== expected.operation ||
     data.requestHash !== expected.requestHash ||
     typeof data.statusCode !== 'number' ||
+    !Number.isInteger(data.statusCode) ||
+    data.statusCode < 200 ||
+    data.statusCode >= 300 ||
     !isRecord(data.responseBody)
   ) {
     throw new HttpError({
@@ -151,6 +203,7 @@ export function resolveIdempotencyReplay<T extends Record<string, unknown>>(
   }
 
   return {
+    kind: 'replay',
     replayed: true,
     statusCode: data.statusCode,
     body: data.responseBody as T,
@@ -169,6 +222,7 @@ export function writeIdempotencyRecord(
     responseBody: Record<string, unknown>;
     auctionId: string;
     serverNow: Timestamp;
+    writeMode: IdempotencyWriteMode;
   }
 ): void {
   const doc: IdempotencyRecordDoc = {
@@ -182,7 +236,11 @@ export function writeIdempotencyRecord(
     createdAt: params.serverNow,
     expiresAt: Timestamp.fromMillis(params.serverNow.toMillis() + IDEMPOTENCY_TTL_MS),
   };
-  tx.create(ref, doc);
+  if (params.writeMode === 'overwrite_expired') {
+    tx.set(ref, doc);
+  } else {
+    tx.create(ref, doc);
+  }
 }
 
 export function generateServerSafeId(prefix: string): string {

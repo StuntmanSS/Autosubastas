@@ -130,13 +130,21 @@ export async function moderateAuctionOnServer(params: {
       notifRef ? tx.get(notifRef) : Promise.resolve(null),
     ]);
 
-    // 2. Reproducción idempotente
-    const replay = resolveIdempotencyReplay<ModerateAuctionResultBody>(idemSnap, {
+    // 2. Reproducción idempotente con caducidad lógica
+    const serverNow = Timestamp.now();
+    const idemResolution = resolveIdempotencyReplay<ModerateAuctionResultBody>(idemSnap, {
       actorUid: actor.uid,
       operation,
       requestHash,
+      now: serverNow,
     });
-    if (replay) return replay;
+    if (idemResolution.kind === 'replay') {
+      return {
+        replayed: true,
+        statusCode: idemResolution.statusCode,
+        body: idemResolution.body,
+      };
+    }
 
     // 3. Validación de administrador real (propietario o delegado con /admins y /users íntegros)
     const adminCtx = assertAdminContextFromSnaps(actor, userSnap, adminSnap);
@@ -169,7 +177,6 @@ export async function moderateAuctionOnServer(params: {
     }
 
     // 4. Reglas específicas por acción (1a approve, 1b reject, 1c cancel)
-    const serverNow = Timestamp.now();
     const safeTitle =
       typeof existing.title === 'string' && existing.title.isWellFormed()
         ? existing.title
@@ -383,6 +390,7 @@ export async function moderateAuctionOnServer(params: {
         responseBody,
         auctionId,
         serverNow,
+        writeMode: idemResolution.kind,
       });
     }
 

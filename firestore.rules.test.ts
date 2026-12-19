@@ -435,13 +435,15 @@ function devAuthCtx(uid: string, email: string, emailVerified = true): RulesTest
 beforeAll(async () => {
   const prodRules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
   const devRules = readFileSync(resolve(process.cwd(), 'firestore.dev.rules'), 'utf8');
+  const [emuHost, emuPortRaw] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
+  const emuPort = Number(emuPortRaw) || 8080;
 
   testEnv = await initializeTestEnvironment({
     projectId: PROJECT_ID,
     firestore: {
       rules: prodRules,
-      host: '127.0.0.1',
-      port: 8080,
+      host: emuHost || '127.0.0.1',
+      port: emuPort,
     },
   });
 
@@ -449,8 +451,8 @@ beforeAll(async () => {
     projectId: DEV_PROJECT_ID,
     firestore: {
       rules: devRules,
-      host: '127.0.0.1',
-      port: 8080,
+      host: emuHost || '127.0.0.1',
+      port: emuPort,
     },
   });
 });
@@ -4985,7 +4987,7 @@ describe('12. Alternativa B — Cierre de bypass directo y endurecimiento ADV-01
     });
     await assertSemanticFails(extraBid.commit());
 
-    // Usuario con las 14 claves legítimas completas -> PERMITIDO en Acción 3
+    // Usuario con las 14 claves legítimas completas -> PERMITIDO en Acción 3 y Acción 2 (presupuesto CEL)
     await assertSucceeds(
       updateDoc(doc(fullValidDb, 'auctions', 'lot_adv06_exp'), {
         status: 'ended_no_sale',
@@ -4993,6 +4995,296 @@ describe('12. Alternativa B — Cierre de bypass directo y endurecimiento ADV-01
         updatedAt: serverTimestamp(),
       })
     );
+
+    const fullValidBid = writeBatch(fullValidDb);
+    fullValidBid.set(doc(fullValidDb, 'auctions', 'lot_active', 'bids', 'bid_full_valid_adv06'), {
+      id: 'bid_full_valid_adv06',
+      auctionId: 'lot_active',
+      bidderId: 'fullValidUser',
+      bidderName: 'Usuario Completo',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    fullValidBid.update(doc(fullValidDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'fullValidUser',
+      highestBidderName: 'Usuario Completo',
+      lastBidId: 'bid_full_valid_adv06',
+      reserveMet: false,
+      endsAt: activeEnds,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(fullValidBid, fullValidDb, {
+      bidId: 'bid_full_valid_adv06',
+      bidderId: 'fullValidUser',
+      bidderName: 'Usuario Completo',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSucceeds(fullValidBid.commit());
+
+    // Casos negativos ADV-06: campos opcionales corruptos y campos obligatorios corruptos
+    const nowPast = Timestamp.fromMillis(nowFloorSecMs() - 60_000);
+    const corruptProfiles: Array<{ uid: string; email: string; overrides: Record<string, unknown> }> = [
+      { uid: 'corruptPhoneUser', email: 'cphone@autosubastas.es', overrides: { phone: 123456789 } },
+      { uid: 'corruptPhotoUser', email: 'cphoto@autosubastas.es', overrides: { photoURL: `https://example.com/${'a'.repeat(500)}` } },
+      { uid: 'corruptProvinceUser', email: 'cprov@autosubastas.es', overrides: { province: true } },
+      { uid: 'corruptCityUser', email: 'ccity@autosubastas.es', overrides: { city: 'c'.repeat(81) } },
+      { uid: 'corruptSuspendedReasonUser', email: 'csusp@autosubastas.es', overrides: { suspendedReason: 42 } },
+      { uid: 'corruptAuditRefUser', email: 'caudit@autosubastas.es', overrides: { lastAdminAuditLogId: 'x'.repeat(129) } },
+      { uid: 'corruptDisplayNameUser', email: 'cname@autosubastas.es', overrides: { displayName: 'A' } },
+      { uid: 'corruptRoleUser', email: 'crole@autosubastas.es', overrides: { role: 'admin' } },
+    ];
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(
+        doc(db, 'auctions', 'lot_adv06_exp2'),
+        makeAuctionDoc('lot_adv06_exp2', 'seller1', {
+          status: 'active',
+          endsAt: pastEnd,
+          hasReserve: false,
+          reserveMet: false,
+          currentBid: 0,
+          bidCount: 0,
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_adv06_exp2', 'private', 'details'),
+        makePrivateDetailsDoc('lot_adv06_exp2', 'seller1', 0)
+      );
+      for (const p of corruptProfiles) {
+        await setDoc(doc(db, 'users', p.uid), makeUserDoc(p.uid, p.email, p.overrides));
+      }
+      // Delegado con /admins válido pero campo opcional corrupto en /users
+      await setDoc(doc(db, 'admins', 'corruptPhoneUser'), {
+        uid: 'corruptPhoneUser',
+        email: 'cphone@autosubastas.es',
+        grantedBy: 'ownerAdmin',
+        auditLogId: 'log_adm_grant_corrupt_phone',
+        createdAt: nowPast,
+      });
+    });
+
+    for (const p of corruptProfiles) {
+      const corruptDb = dbOf(authCtx(p.uid, p.email));
+      // Acción 3 (cierre vencido) -> DENEGADO
+      await assertSemanticFails(
+        updateDoc(doc(corruptDb, 'auctions', 'lot_adv06_exp2'), {
+          status: 'ended_no_sale',
+          reserveMet: false,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Acción 2 (puja) -> DENEGADO
+      const badBidId = `bid_corrupt_${p.uid}`;
+      const badBid = writeBatch(corruptDb);
+      badBid.set(doc(corruptDb, 'auctions', 'lot_active', 'bids', badBidId), {
+        id: badBidId,
+        auctionId: 'lot_active',
+        bidderId: p.uid,
+        bidderName: 'Usuario Corrupto',
+        amount: 22000,
+        createdAt: serverTimestamp(),
+      });
+      badBid.update(doc(corruptDb, 'auctions', 'lot_active'), {
+        currentBid: 22000,
+        bidCount: 2,
+        highestBidderId: p.uid,
+        highestBidderName: 'Usuario Corrupto',
+        lastBidId: badBidId,
+        reserveMet: false,
+        endsAt: activeEnds,
+        updatedAt: serverTimestamp(),
+      });
+      addBidAuditLog(badBid, corruptDb, {
+        bidId: badBidId,
+        bidderId: p.uid,
+        bidderName: 'Usuario Corrupto',
+        auctionId: 'lot_active',
+        amount: 22000,
+      });
+      await assertSemanticFails(badBid.commit());
+    }
+
+    // Delegado con /users opcional corrupto (phone numérico) pierde privilegios isAdmin() en Acción 1d
+    const corruptDelegatedDb = dbOf(authCtx('corruptPhoneUser', 'cphone@autosubastas.es'));
+    await assertSemanticFails(
+      updateDoc(doc(corruptDelegatedDb, 'auctions', 'lot_active'), {
+        featured: true,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Peor escenario CEL reproducible en Acción 2:
+    // perfil completo de 14 claves + hasReserve: true + maxEndsAt + currentBid > 0 + ventana anti-sniping activa
+    // + platformSettings/config + batch atómico completo (6 documentos: bid, auction, userBid, outbid, bid_placed, auditLog)
+    const worstEndsMs = nowFloorSecMs() + 60_000;
+    const worstExtendedEnds = Timestamp.fromMillis(worstEndsMs + 120_000);
+    const worstMaxEnds = Timestamp.fromMillis(worstEndsMs + 3600_000);
+    const worstAuctionDoc = makeAuctionDoc('lot_adv06_worst_cel', 'seller1', {
+      status: 'active',
+      hasReserve: true,
+      reserveMet: false,
+      currentBid: 29500,
+      bidCount: 4,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_prev_4',
+      endsAt: Timestamp.fromMillis(worstEndsMs),
+      maxEndsAt: worstMaxEnds,
+    });
+    const worstPrivateDoc = makePrivateDetailsDoc('lot_adv06_worst_cel', 'seller1', 30000);
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'auctions', 'lot_adv06_worst_cel'), worstAuctionDoc);
+      await setDoc(doc(db, 'auctions', 'lot_adv06_worst_cel', 'private', 'details'), worstPrivateDoc);
+    });
+
+    const worstCelBid = writeBatch(fullValidDb);
+    worstCelBid.set(doc(fullValidDb, 'auctions', 'lot_adv06_worst_cel', 'bids', 'bid_worst_cel_14'), {
+      id: 'bid_worst_cel_14',
+      auctionId: 'lot_adv06_worst_cel',
+      bidderId: 'fullValidUser',
+      bidderName: 'Usuario Completo',
+      amount: 30000,
+      createdAt: serverTimestamp(),
+    });
+    worstCelBid.update(doc(fullValidDb, 'auctions', 'lot_adv06_worst_cel'), {
+      currentBid: 30000,
+      bidCount: 5,
+      highestBidderId: 'fullValidUser',
+      highestBidderName: 'Usuario Completo',
+      lastBidId: 'bid_worst_cel_14',
+      reserveMet: true,
+      endsAt: worstExtendedEnds,
+      updatedAt: serverTimestamp(),
+    });
+    worstCelBid.set(doc(fullValidDb, 'userBids', 'bid_worst_cel_14'), {
+      id: 'bid_worst_cel_14',
+      userId: 'fullValidUser',
+      auctionId: 'lot_adv06_worst_cel',
+      auctionSlug: worstAuctionDoc.slug,
+      auctionTitle: worstAuctionDoc.title,
+      coverImage: worstAuctionDoc.coverImage,
+      amount: 30000,
+      createdAt: serverTimestamp(),
+    });
+    worstCelBid.set(doc(fullValidDb, 'users', 'bidder1', 'notifications', 'outbid_bid_worst_cel_14'), {
+      id: 'outbid_bid_worst_cel_14',
+      userId: 'bidder1',
+      type: 'outbid',
+      title: 'Tu puja ha sido superada',
+      message: 'Alguien ha pujado 30.000 € en Porsche 911 Carrera 3.2 1988.',
+      auctionId: 'lot_adv06_worst_cel',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+    worstCelBid.set(doc(fullValidDb, 'users', 'fullValidUser', 'notifications', 'bid_bid_worst_cel_14'), {
+      id: 'bid_bid_worst_cel_14',
+      userId: 'fullValidUser',
+      type: 'bid_placed',
+      title: 'Puja registrada',
+      message: 'Has registrado una puja de 30.000 € en Porsche 911 Carrera 3.2 1988.',
+      auctionId: 'lot_adv06_worst_cel',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+    addBidAuditLog(worstCelBid, fullValidDb, {
+      bidId: 'bid_worst_cel_14',
+      bidderId: 'fullValidUser',
+      bidderName: 'Usuario Completo',
+      auctionId: 'lot_adv06_worst_cel',
+      amount: 30000,
+    });
+    await assertSucceeds(worstCelBid.commit());
+
+    // En la misma subasta en peor caso, un usuario con campo opcional corrupto sigue bloqueado atómicamente
+    const corruptWorstBid = writeBatch(corruptDelegatedDb);
+    corruptWorstBid.set(
+      doc(corruptDelegatedDb, 'auctions', 'lot_adv06_worst_cel', 'bids', 'bid_worst_cel_corrupt'),
+      {
+        id: 'bid_worst_cel_corrupt',
+        auctionId: 'lot_adv06_worst_cel',
+        bidderId: 'corruptPhoneUser',
+        bidderName: 'Usuario Corrupto',
+        amount: 30500,
+        createdAt: serverTimestamp(),
+      }
+    );
+    corruptWorstBid.update(doc(corruptDelegatedDb, 'auctions', 'lot_adv06_worst_cel'), {
+      currentBid: 30500,
+      bidCount: 6,
+      highestBidderId: 'corruptPhoneUser',
+      highestBidderName: 'Usuario Corrupto',
+      lastBidId: 'bid_worst_cel_corrupt',
+      reserveMet: true,
+      endsAt: worstExtendedEnds,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(corruptWorstBid, corruptDelegatedDb, {
+      bidId: 'bid_worst_cel_corrupt',
+      bidderId: 'corruptPhoneUser',
+      bidderName: 'Usuario Corrupto',
+      auctionId: 'lot_adv06_worst_cel',
+      amount: 30500,
+    });
+    await assertSemanticFails(corruptWorstBid.commit());
+
+    // Paridad exacta en firestore.dev.rules con el mismo perfil válido de 14 claves en peor escenario CEL
+    await devTestEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'platformSettings', 'config'), makePlatformSettings());
+      await setDoc(
+        doc(db, 'users', 'fullValidUser'),
+        makeUserDoc('fullValidUser', 'full@autosubastas.es', {
+          phone: '+34600112233',
+          province: 'Madrid',
+          city: 'Madrid',
+          photoURL: 'https://example.com/avatar.jpg',
+          suspendedReason: '',
+          lastAdminAuditLogId: 'log_usr_react_1',
+        })
+      );
+      await setDoc(doc(db, 'auctions', 'lot_adv06_worst_cel'), worstAuctionDoc);
+      await setDoc(doc(db, 'auctions', 'lot_adv06_worst_cel', 'private', 'details'), worstPrivateDoc);
+    });
+    const devFullValidDb = dbOf(
+      devTestEnv.authenticatedContext('fullValidUser', {
+        email: 'full@autosubastas.es',
+        email_verified: true,
+      })
+    );
+    const devWorstBid = writeBatch(devFullValidDb);
+    devWorstBid.set(doc(devFullValidDb, 'auctions', 'lot_adv06_worst_cel', 'bids', 'bid_worst_dev_14'), {
+      id: 'bid_worst_dev_14',
+      auctionId: 'lot_adv06_worst_cel',
+      bidderId: 'fullValidUser',
+      bidderName: 'Usuario Completo',
+      amount: 30000,
+      createdAt: serverTimestamp(),
+    });
+    devWorstBid.update(doc(devFullValidDb, 'auctions', 'lot_adv06_worst_cel'), {
+      currentBid: 30000,
+      bidCount: 5,
+      highestBidderId: 'fullValidUser',
+      highestBidderName: 'Usuario Completo',
+      lastBidId: 'bid_worst_dev_14',
+      reserveMet: true,
+      endsAt: worstExtendedEnds,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(devWorstBid, devFullValidDb, {
+      bidId: 'bid_worst_dev_14',
+      bidderId: 'fullValidUser',
+      bidderName: 'Usuario Completo',
+      auctionId: 'lot_adv06_worst_cel',
+      amount: 30000,
+    });
+    await assertSucceeds(devWorstBid.commit());
   });
 
   it('ADV-ADMIN: isAdmin() rechaza documentos /admins/{uid} vacíos, incompletos, auto-concedidos, con email distinto o con clave extra', async () => {

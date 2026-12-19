@@ -17,13 +17,13 @@
     "deploy:rules:dev": "firebase deploy --only firestore:rules --config firebase.dev.json --project development",
     "test:rules": "firebase emulators:exec --only firestore \"vitest run firestore.rules.test.ts\"",
     "test:rules:direct": "vitest run firestore.rules.test.ts",
-    "test:unit": "vitest run server/validators/__tests__/utf16Validators.test.ts",
-    "test:backend": "firebase emulators:exec --only firestore \"vitest run server/__tests__/\"",
-    "test:backend:direct": "vitest run server/__tests__/",
-    "test:all": "firebase emulators:exec --only firestore \"vitest run firestore.rules.test.ts server/validators/__tests__/utf16Validators.test.ts server/__tests__/\""
+    "test:unit": "vitest run server/validators/__tests__/utf16Validators.test.ts server/__tests__/configAndAppCheck.unit.test.ts src/",
+    "test:backend": "firebase emulators:exec --only firestore \"vitest run server/__tests__/auctionBackend.integration.test.ts server/__tests__/utf16Parity.test.ts\"",
+    "test:backend:direct": "vitest run server/__tests__/auctionBackend.integration.test.ts server/__tests__/utf16Parity.test.ts",
+    "test:all": "firebase emulators:exec --only firestore \"vitest run firestore.rules.test.ts server/validators/__tests__/utf16Validators.test.ts server/__tests__/ src/\""
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24.0.0 <25.0.0"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

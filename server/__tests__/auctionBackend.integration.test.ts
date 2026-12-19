@@ -6,7 +6,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { deleteApp, initializeApp, type App } from 'firebase-admin/app';
-import { getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApiApp } from '../app.ts';
 import type { AppCheckEnforcementMode, AppCheckVerifier } from '../auth/verifyAppCheck.ts';
@@ -1063,4 +1063,537 @@ describe('5. Rate limiting, Content-Type, 100 KB, concurrencia en vuelo y App Ch
     }
   });
 });
+
+describe('Segunda auditoría — Recuperación con atribución estricta, revocación admin, idempotencia y borradores corruptos', () => {
+  it('permite recuperar submit tras revocar /admins/{uid} al mismo actor sin conceder permisos administrativos residuales', async () => {
+    await seedUser(db, 'admin_del_1', 'delegado@autosubastas.es', 'Ana Moderadora');
+    await seedDelegatedAdmin(db, 'admin_del_1', 'delegado@autosubastas.es');
+
+    // Admin delegado envía y publica directamente en active (auditLog.actorRole === 'admin')
+    const submitted = await apiJson(srv.baseUrl, '/api/auctions/submit', {
+      token: 'tok_delegated_admin',
+      idempotencyKey: 'k_rev_sub_1',
+      body: makeVehiclePayload({
+        auctionId: 'lot_rev_sub_1',
+        publishImmediatelyAsAdmin: true,
+      }),
+    });
+    expect(submitted.status).toBe(201);
+    expect(submitted.body.status).toBe('active');
+
+    // Se revoca el rol de administrador delegado eliminando /admins/admin_del_1
+    await db.collection('admins').doc('admin_del_1').delete();
+
+    // 1. El mismo UID sigue pudiendo recuperar el submit ya confirmado (solo lectura)
+    const recovered = await apiJson(
+      srv.baseUrl,
+      '/api/auctions/lot_rev_sub_1/operation-state?op=submit',
+      {
+        method: 'GET',
+        token: 'tok_delegated_admin',
+      }
+    );
+    expect(recovered.status).toBe(200);
+    expect(recovered.body.recovered).toBe(true);
+    expect(recovered.body.status).toBe('active');
+
+    // 2. El mismo UID revocado ya NO puede moderar ni recuperar moderación (contrato real: { action, reason })
+    const modAttempt = await apiJson(srv.baseUrl, '/api/auctions/lot_rev_sub_1/moderate', {
+      token: 'tok_delegated_admin',
+      idempotencyKey: 'k_rev_mod_1',
+      body: { action: 'cancel', reason: 'Intento tras revocación' },
+    });
+    expect(modAttempt.status).toBe(403);
+    expect(modAttempt.body.code).toBe('ADMIN_REQUIRED');
+
+    const modRecoveryApprove = await apiJson(
+      srv.baseUrl,
+      '/api/auctions/lot_rev_sub_1/operation-state?op=approve',
+      {
+        method: 'GET',
+        token: 'tok_delegated_admin',
+      }
+    );
+    expect(modRecoveryApprove.status).toBe(403);
+    expect(modRecoveryApprove.body.code).toBe('ADMIN_REQUIRED');
+
+    const modRecoveryCancel = await apiJson(
+      srv.baseUrl,
+      '/api/auctions/lot_rev_sub_1/operation-state?op=cancel',
+      {
+        method: 'GET',
+        token: 'tok_delegated_admin',
+      }
+    );
+    expect(modRecoveryCancel.status).toBe(403);
+    expect(modRecoveryCancel.body.code).toBe('ADMIN_REQUIRED');
+
+    // Estado intacto: la subasta sigue activa y no se generó ningún auditLog de cancelación
+    const afterRevSnap = await db.collection('auctions').doc('lot_rev_sub_1').get();
+    expect(afterRevSnap.data()?.status).toBe('active');
+    const cancelLogSnap = await db.collection('auditLogs').doc('log_cancel_lot_rev_sub_1').get();
+    expect(cancelLogSnap.exists).toBe(false);
+
+    // 3. Un nuevo submit del mismo UID revocado con publishImmediatelyAsAdmin: true cae a pending_review como 'user'
+    const postRevSubmit = await apiJson(srv.baseUrl, '/api/auctions/submit', {
+      token: 'tok_delegated_admin',
+      idempotencyKey: 'k_rev_sub_2',
+      body: makeVehiclePayload({
+        auctionId: 'lot_rev_sub_2',
+        publishImmediatelyAsAdmin: true,
+      }),
+    });
+    expect(postRevSubmit.status).toBe(201);
+    expect(postRevSubmit.body.status).toBe('pending_review');
+    const postRevAudit = await db.collection('auditLogs').doc('log_sub_lot_rev_sub_2').get();
+    expect(postRevAudit.exists).toBe(true);
+    expect(postRevAudit.data()?.actorRole).toBe('user');
+  });
+
+  it('impide que Admin B recupere la moderación de Admin A y rechaza auditLogs o snapshots manipulados', async () => {
+    await seedUser(db, 'seller_1', 'seller1@autosubastas.es', 'Carlos Sainz');
+    await seedUser(db, 'admin_del_1', 'delegado@autosubastas.es', 'Ana Moderadora');
+    await seedDelegatedAdmin(db, 'admin_del_1', 'delegado@autosubastas.es');
+    await seedUser(db, 'owner_uid_1', OWNER_EMAIL, 'Propietario Turbo');
+
+    const sub = await apiJson(srv.baseUrl, '/api/auctions/submit', {
+      token: 'tok_seller',
+      idempotencyKey: 'k_mod_attr_sub',
+      body: makeVehiclePayload({ auctionId: 'lot_mod_attr_1' }),
+    });
+    expect(sub.status).toBe(201);
+
+    const approved = await apiJson(srv.baseUrl, '/api/auctions/lot_mod_attr_1/moderate', {
+      token: 'tok_delegated_admin',
+      idempotencyKey: 'k_mod_attr_app',
+      body: { action: 'approve' },
+    });
+    expect(approved.status).toBe(200);
+
+    // Admin A (quien aprobó) recupera con éxito
+    const recA = await apiJson(
+      srv.baseUrl,
+      '/api/auctions/lot_mod_attr_1/operation-state?op=approve',
+      { method: 'GET', token: 'tok_delegated_admin' }
+    );
+    expect(recA.status).toBe(200);
+    expect(recA.body.recovered).toBe(true);
+
+    // Admin B (owner_admin) NO puede atribuirse la aprobación de Admin A
+    const recB = await apiJson(
+      srv.baseUrl,
+      '/api/auctions/lot_mod_attr_1/operation-state?op=approve',
+      { method: 'GET', token: 'tok_owner_admin' }
+    );
+    expect(recB.status).toBe(200);
+    expect(recB.body.recovered).toBe(false);
+
+    // Si el snapshot tiene approvedBy manipulado -> recovered: false incluso para Admin A
+    await db
+      .collection('auctions')
+      .doc('lot_mod_attr_1')
+      .collection('snapshots')
+      .doc('approved')
+      .update({ approvedBy: 'owner_uid_1' });
+
+    const recTampered = await apiJson(
+      srv.baseUrl,
+      '/api/auctions/lot_mod_attr_1/operation-state?op=approve',
+      { method: 'GET', token: 'tok_delegated_admin' }
+    );
+    expect(recTampered.status).toBe(200);
+    expect(recTampered.body.recovered).toBe(false);
+  });
+
+  it(
+    'idempotencia en Firestore real: replay, conflicto, caducidad lógica, registros legacy sin expiresAt y corruptos',
+    async () => {
+      await seedUser(db, 'seller_1', 'seller1@autosubastas.es', 'Carlos Sainz');
+      const crypto = await import('node:crypto');
+      const hashKey = (k: string) => crypto.createHash('sha256').update(k, 'utf8').digest('hex');
+
+      // 1. Replay con misma clave y mismo payload -> 201 con X-Idempotent-Replay: true
+      const seqPayload = makeVehiclePayload({ auctionId: 'lot_idem_seq_1' });
+      const first = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: 'k_idem_seq_1',
+        body: seqPayload,
+      });
+      expect(first.status).toBe(201);
+      expect(first.headers.get('x-idempotent-replay')).toBeNull();
+
+      const replay = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: 'k_idem_seq_1',
+        body: seqPayload,
+      });
+      expect(replay.status).toBe(201);
+      expect(replay.headers.get('x-idempotent-replay')).toBe('true');
+      expect(replay.body.auctionId).toBe('lot_idem_seq_1');
+      expect(replay.body.slug).toBe(first.body.slug);
+
+      // 2. Conflicto con misma clave y payload diferente -> 409 sin crear segundo borrador
+      const conflict = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: 'k_idem_seq_1',
+        body: makeVehiclePayload({ auctionId: 'lot_idem_seq_conflict', title: 'Audi Quattro 1984' }),
+      });
+      expect(conflict.status).toBe(409);
+      expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+      expect((await db.collection('auctions').doc('lot_idem_seq_conflict').get()).exists).toBe(false);
+
+      // 3. Reutilización de clave caducada (expiresAt en pasado) -> 201 vía tx.set() con nuevo expiresAt
+      const expKey = 'k_idem_expired_1';
+      const expHash = hashKey(expKey);
+      await db
+        .collection('apiIdempotency')
+        .doc(`seller_1_${expHash}`)
+        .set({
+          keyHash: expHash,
+          actorUid: 'seller_1',
+          operation: 'create_draft',
+          requestHash: 'old_request_hash',
+          statusCode: 201,
+          responseBody: { auctionId: 'lot_old_expired', slug: 'old-expired' },
+          auctionId: 'lot_old_expired',
+          createdAt: Timestamp.fromMillis(Date.now() - 48 * 60 * 60 * 1000),
+          expiresAt: Timestamp.fromMillis(Date.now() - 1000),
+        });
+
+      const reused = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: expKey,
+        body: makeVehiclePayload({ auctionId: 'lot_reused_after_exp' }),
+      });
+      expect(reused.status).toBe(201);
+      expect(reused.headers.get('x-idempotent-replay')).toBeNull();
+      expect(reused.body.auctionId).toBe('lot_reused_after_exp');
+      const refreshedIdem = (await db.collection('apiIdempotency').doc(`seller_1_${expHash}`).get()).data();
+      expect((refreshedIdem?.expiresAt as Timestamp).toMillis()).toBeGreaterThan(Date.now());
+
+      // 4. Registro legacy sin campo expiresAt (vigente < 24h -> replay/conflicto; caducado > 24h -> reutilizable)
+      const legacyKey = 'k_idem_legacy_1';
+      const legacyHash = hashKey(legacyKey);
+      const legacyPayload = makeVehiclePayload({ auctionId: 'lot_idem_legacy_1' });
+      const legacyInit = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: legacyKey,
+        body: legacyPayload,
+      });
+      expect(legacyInit.status).toBe(201);
+
+      const legacyRef = db.collection('apiIdempotency').doc(`seller_1_${legacyHash}`);
+      await legacyRef.update({ expiresAt: FieldValue.delete() });
+
+      // Legacy vigente (< 24h desde createdAt): mismo payload -> replay 201; distinto -> 409
+      const legacyReplay = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: legacyKey,
+        body: legacyPayload,
+      });
+      expect(legacyReplay.status).toBe(201);
+      expect(legacyReplay.headers.get('x-idempotent-replay')).toBe('true');
+      expect(legacyReplay.body.auctionId).toBe('lot_idem_legacy_1');
+
+      const legacyConflict = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: legacyKey,
+        body: makeVehiclePayload({ auctionId: 'lot_idem_legacy_diff', title: 'BMW E30 M3 1989' }),
+      });
+      expect(legacyConflict.status).toBe(409);
+      expect(legacyConflict.body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+
+      // Legacy caducado (sin expiresAt y createdAt > 24h atrás) -> reutilizable y escribe expiresAt nuevo
+      await legacyRef.update({
+        createdAt: Timestamp.fromMillis(Date.now() - 25 * 60 * 60 * 1000),
+      });
+      const legacyReused = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: legacyKey,
+        body: makeVehiclePayload({ auctionId: 'lot_idem_legacy_reused' }),
+      });
+      expect(legacyReused.status).toBe(201);
+      expect(legacyReused.headers.get('x-idempotent-replay')).toBeNull();
+      expect(legacyReused.body.auctionId).toBe('lot_idem_legacy_reused');
+      const legacyUpdatedDoc = (await legacyRef.get()).data();
+      expect(legacyUpdatedDoc?.expiresAt).toBeInstanceOf(Timestamp);
+
+      // 5. Registros corruptos (sin timestamps y con expiresAt no-Timestamp) -> 409 fail-closed
+      const corruptKey = 'k_idem_corrupt_1';
+      const corruptHash = hashKey(corruptKey);
+      await db
+        .collection('apiIdempotency')
+        .doc(`seller_1_${corruptHash}`)
+        .set({
+          keyHash: corruptHash,
+          actorUid: 'seller_1',
+          operation: 'create_draft',
+          requestHash: 'anything',
+          statusCode: 201,
+          responseBody: { auctionId: 'lot_corrupt' },
+        });
+
+      const corruptRes = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: corruptKey,
+        body: makeVehiclePayload({ auctionId: 'lot_after_corrupt' }),
+      });
+      expect(corruptRes.status).toBe(409);
+      expect(corruptRes.body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+
+      const badExpKey = 'k_idem_bad_exp_1';
+      const badExpHash = hashKey(badExpKey);
+      await db
+        .collection('apiIdempotency')
+        .doc(`seller_1_${badExpHash}`)
+        .set({
+          keyHash: badExpHash,
+          actorUid: 'seller_1',
+          operation: 'create_draft',
+          requestHash: 'anything',
+          statusCode: 201,
+          responseBody: { auctionId: 'lot_bad_exp' },
+          createdAt: Timestamp.now(),
+          expiresAt: 'not-a-timestamp',
+        });
+
+      const badExpRes = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: badExpKey,
+        body: makeVehiclePayload({ auctionId: 'lot_after_bad_exp' }),
+      });
+      expect(badExpRes.status).toBe(409);
+      expect(badExpRes.body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+    },
+    15_000
+  );
+
+  it(
+    'idempotencia concurrente real y atomicidad negocio/idempotencia en transacciones Firestore',
+    async () => {
+      await seedUser(db, 'seller_1', 'seller1@autosubastas.es', 'Carlos Sainz');
+      const crypto = await import('node:crypto');
+      const hashKey = (k: string) => crypto.createHash('sha256').update(k, 'utf8').digest('hex');
+
+      // 6. Dos peticiones concurrentes con misma clave y mismo payload -> ambas 201, exactamente un replay
+      const payloadA = makeVehiclePayload({ auctionId: 'lot_idem_conc_1' });
+      const [c1, c2] = await Promise.all([
+        apiJson(srv.baseUrl, '/api/auctions/drafts', {
+          token: 'tok_seller',
+          idempotencyKey: 'k_idem_conc_same',
+          body: payloadA,
+        }),
+        apiJson(srv.baseUrl, '/api/auctions/drafts', {
+          token: 'tok_seller',
+          idempotencyKey: 'k_idem_conc_same',
+          body: payloadA,
+        }),
+      ]);
+      expect([c1.status, c2.status]).toEqual([201, 201]);
+      expect(c1.body.auctionId).toBe('lot_idem_conc_1');
+      expect(c2.body.auctionId).toBe('lot_idem_conc_1');
+      expect(c1.body.slug).toBe(c2.body.slug);
+      const replayHeaders = [
+        c1.headers.get('x-idempotent-replay'),
+        c2.headers.get('x-idempotent-replay'),
+      ];
+      expect(replayHeaders.filter((h) => h === 'true')).toHaveLength(1);
+      expect(replayHeaders.filter((h) => h === null)).toHaveLength(1);
+      expect((await db.collection('auctions').doc('lot_idem_conc_1').get()).exists).toBe(true);
+      expect(
+        (await db.collection('apiIdempotency').doc(`seller_1_${hashKey('k_idem_conc_same')}`).get())
+          .exists
+      ).toBe(true);
+
+      // 7. Dos peticiones concurrentes con misma clave y payloads distintos -> una 201 y otra 409, solo existe la ganadora
+      const [d1, d2] = await Promise.all([
+        apiJson(srv.baseUrl, '/api/auctions/drafts', {
+          token: 'tok_seller',
+          idempotencyKey: 'k_idem_conc_diff',
+          body: makeVehiclePayload({ auctionId: 'lot_idem_diff_a', title: 'Ferrari 308 GTB 1980' }),
+        }),
+        apiJson(srv.baseUrl, '/api/auctions/drafts', {
+          token: 'tok_seller',
+          idempotencyKey: 'k_idem_conc_diff',
+          body: makeVehiclePayload({ auctionId: 'lot_idem_diff_b', title: 'Lancia Delta Integrale 1991' }),
+        }),
+      ]);
+      const sortedStatuses = [d1.status, d2.status].sort((a, b) => a - b);
+      expect(sortedStatuses).toEqual([201, 409]);
+      const winner = d1.status === 201 ? d1 : d2;
+      const loser = d1.status === 409 ? d1 : d2;
+      expect(loser.body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+      const winnerId = winner.body.auctionId as string;
+      const loserId = winnerId === 'lot_idem_diff_a' ? 'lot_idem_diff_b' : 'lot_idem_diff_a';
+      expect((await db.collection('auctions').doc(winnerId).get()).exists).toBe(true);
+      expect((await db.collection('auctions').doc(loserId).get()).exists).toBe(false);
+      expect(
+        (await db.collection('auctions').doc(loserId).collection('private').doc('details').get())
+          .exists
+      ).toBe(false);
+
+      // 8. Atomicidad entre mutación de negocio y registro de idempotencia ante rollback transaccional
+      const rbKey = 'k_idem_rollback_1';
+      const rbDocRef = db.collection('apiIdempotency').doc(`seller_1_${hashKey(rbKey)}`);
+      const failedCreate = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: rbKey,
+        body: makeVehiclePayload({ auctionId: 'lot_idem_conc_1' }), // ya existe -> 409 AUCTION_ALREADY_EXISTS
+      });
+      expect(failedCreate.status).toBe(409);
+      expect(failedCreate.body.code).toBe('AUCTION_ALREADY_EXISTS');
+      expect((await rbDocRef.get()).exists).toBe(false);
+
+      // Como la transacción fallida no escribió apiIdempotency, la clave sigue intacta y usable en una operación válida
+      const okAfterRb = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+        token: 'tok_seller',
+        idempotencyKey: rbKey,
+        body: makeVehiclePayload({ auctionId: 'lot_idem_after_rb' }),
+      });
+      expect(okAfterRb.status).toBe(201);
+      expect((await db.collection('auctions').doc('lot_idem_after_rb').get()).exists).toBe(true);
+      expect((await rbDocRef.get()).exists).toBe(true);
+    },
+    25_000
+  );
+
+  it('valida integridad de borradores en 4a/4b, rechaza borradores corruptos y preserva sellerName original', async () => {
+    await seedUser(db, 'seller_1', 'seller1@autosubastas.es', 'Nombre Inicial Vendedor');
+
+    const created = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_preserve_1',
+      body: makeVehiclePayload({ auctionId: 'lot_draft_pres_1' }),
+    });
+    expect(created.status).toBe(201);
+    const createdSnap = await db.collection('auctions').doc('lot_draft_pres_1').get();
+    // formatPublicSellerNameSafe('Nombre Inicial Vendedor') === 'Nombre I.'
+    expect(createdSnap.data()?.sellerName).toBe('Nombre I.');
+
+    // El usuario cambia su displayName en /users/seller_1 después de crear el borrador
+    // (si el backend lo regenerase desde el perfil actual produciría 'Nombre N.')
+    await db.collection('users').doc('seller_1').update({ displayName: 'Nombre Nuevo Perfil' });
+
+    // Editar borrador (Acción 4a: PUT /api/auctions/:auctionId/draft) debe preservar el sellerName original
+    const edited = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_pres_1/draft', {
+      method: 'PUT',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_preserve_2',
+      body: makeVehiclePayload({
+        auctionId: 'lot_draft_pres_1',
+        title: 'Porsche 911 Carrera 3.2 Editado',
+      }),
+    });
+    expect(edited.status).toBe(200);
+    const afterEditSnap = await db.collection('auctions').doc('lot_draft_pres_1').get();
+    expect(afterEditSnap.data()?.title).toBe('Porsche 911 Carrera 3.2 Editado');
+    expect(afterEditSnap.data()?.sellerName).toBe('Nombre I.');
+
+    // Enviar borrador (Acción 4b: POST /api/auctions/:auctionId/submit) también debe preservar sellerName original
+    const submitted = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_pres_1/submit', {
+      method: 'POST',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_preserve_3',
+      body: makeVehiclePayload({
+        auctionId: 'lot_draft_pres_1',
+        title: 'Porsche 911 Carrera 3.2 Enviado',
+      }),
+    });
+    expect(submitted.status).toBe(200);
+    expect(submitted.body.status).toBe('pending_review');
+    const afterSubmitSnap = await db.collection('auctions').doc('lot_draft_pres_1').get();
+    expect(afterSubmitSnap.data()?.status).toBe('pending_review');
+    expect(afterSubmitSnap.data()?.sellerName).toBe('Nombre I.');
+
+    // Segundo borrador para verificar rechazo por integridad en 4a y 4b antes de modificar o publicar
+    const createdCorrupt = await apiJson(srv.baseUrl, '/api/auctions/drafts', {
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_init',
+      body: makeVehiclePayload({ auctionId: 'lot_draft_corrupt_1' }),
+    });
+    expect(createdCorrupt.status).toBe(201);
+
+    // Caso corrupto A: sellerName vacío -> 4a y 4b devuelven 409 sin escrituras parciales ni auditLog
+    await db.collection('auctions').doc('lot_draft_corrupt_1').update({ sellerName: '' });
+    const beforeCorruptA = (await db.collection('auctions').doc('lot_draft_corrupt_1').get()).data();
+
+    const corruptEditA = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_corrupt_1/draft', {
+      method: 'PUT',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_edit_a',
+      body: makeVehiclePayload({
+        auctionId: 'lot_draft_corrupt_1',
+        title: 'Intento Sobrescribir Corrupto A',
+      }),
+    });
+    expect(corruptEditA.status).toBe(409);
+
+    const corruptSubmitA = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_corrupt_1/submit', {
+      method: 'POST',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_submit_a',
+      body: makeVehiclePayload({
+        auctionId: 'lot_draft_corrupt_1',
+        title: 'Intento Publicar Corrupto A',
+      }),
+    });
+    expect(corruptSubmitA.status).toBe(409);
+
+    const afterCorruptA = (await db.collection('auctions').doc('lot_draft_corrupt_1').get()).data();
+    expect(afterCorruptA?.title).toBe(beforeCorruptA?.title);
+    expect(afterCorruptA?.status).toBe('draft');
+    expect((await db.collection('auditLogs').doc('log_sub_lot_draft_corrupt_1').get()).exists).toBe(
+      false
+    );
+
+    // Caso corrupto B: clave extra no autorizada en el borrador -> 4a y 4b devuelven 409
+    await db.collection('auctions').doc('lot_draft_corrupt_1').update({
+      sellerName: 'Nombre I.',
+      rogueExtraKey: 'tampered',
+    });
+    const corruptEditB = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_corrupt_1/draft', {
+      method: 'PUT',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_edit_b',
+      body: makeVehiclePayload({ auctionId: 'lot_draft_corrupt_1' }),
+    });
+    expect(corruptEditB.status).toBe(409);
+    const corruptSubmitB = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_corrupt_1/submit', {
+      method: 'POST',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_submit_b',
+      body: makeVehiclePayload({ auctionId: 'lot_draft_corrupt_1' }),
+    });
+    expect(corruptSubmitB.status).toBe(409);
+
+    // Caso corrupto C: incoherencia entre hasReserve: true y /private/details.reservePrice === 0 -> 4a y 4b devuelven 409
+    await db.collection('auctions').doc('lot_draft_corrupt_1').update({
+      rogueExtraKey: FieldValue.delete(),
+    });
+    await db
+      .collection('auctions')
+      .doc('lot_draft_corrupt_1')
+      .collection('private')
+      .doc('details')
+      .update({ reservePrice: 0 });
+    const corruptEditC = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_corrupt_1/draft', {
+      method: 'PUT',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_edit_c',
+      body: makeVehiclePayload({ auctionId: 'lot_draft_corrupt_1' }),
+    });
+    expect(corruptEditC.status).toBe(409);
+    const corruptSubmitC = await apiJson(srv.baseUrl, '/api/auctions/lot_draft_corrupt_1/submit', {
+      method: 'POST',
+      token: 'tok_seller',
+      idempotencyKey: 'k_draft_corrupt_submit_c',
+      body: makeVehiclePayload({ auctionId: 'lot_draft_corrupt_1' }),
+    });
+    expect(corruptSubmitC.status).toBe(409);
+    expect((await db.collection('auditLogs').doc('log_sub_lot_draft_corrupt_1').get()).exists).toBe(
+      false
+    );
+  });
+});
+
 

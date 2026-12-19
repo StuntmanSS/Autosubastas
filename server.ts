@@ -31,9 +31,18 @@ function resolvePort(): number {
 async function startServer(): Promise<void> {
   const environment = resolveServerEnvironmentMode(process.env);
   const port = resolvePort();
-  const trustProxy = parseTrustProxySetting(process.env.TRUST_PROXY);
+  const trustProxy = parseTrustProxySetting(
+    process.env.TRUST_PROXY !== undefined
+      ? process.env.TRUST_PROXY
+      : process.env.K_SERVICE
+        ? '1'
+        : undefined
+  );
   const allowedOrigins = parseAllowedOrigins(process.env.API_ALLOWED_ORIGINS);
-  const appCheckMode = resolveAppCheckEnforcementMode(process.env.APP_CHECK_ENFORCEMENT);
+  const appCheckMode = resolveAppCheckEnforcementMode(
+    process.env.APP_CHECK_ENFORCEMENT,
+    environment
+  );
   const serveStaticFrontend = (process.env.SERVE_STATIC_FRONTEND || 'true').trim().toLowerCase() !== 'false';
 
   let adminCtx: FirebaseAdminContext | null = null;
@@ -103,7 +112,7 @@ async function startServer(): Promise<void> {
     console.log(
       `[server] Escuchando en http://0.0.0.0:${port} (env=${environment}, api=${
         adminCtx ? (adminCtx.usingEmulator ? 'emulator' : 'configured') : 'fail-closed'
-      })`
+      }, appCheck=${appCheckMode})`
     );
   });
 

@@ -113,12 +113,20 @@ export async function createDraftAuction(params: {
       prevRef ? tx.get(prevRef) : Promise.resolve(null),
     ]);
 
-    const replay = resolveIdempotencyReplay<SaveDraftResultBody>(idemSnap, {
+    const serverNow = Timestamp.now();
+    const idemResolution = resolveIdempotencyReplay<SaveDraftResultBody>(idemSnap, {
       actorUid: actor.uid,
       operation: 'create_draft',
       requestHash,
+      now: serverNow,
     });
-    if (replay) return replay;
+    if (idemResolution.kind === 'replay') {
+      return {
+        replayed: true,
+        statusCode: idemResolution.statusCode,
+        body: idemResolution.body,
+      };
+    }
 
     // 2. Validación de cuenta activa y precondiciones
     const activeUser = assertActiveUserAccountFromSnap(userSnap, actor);
@@ -156,7 +164,6 @@ export async function createDraftAuction(params: {
     }
 
     // 3. Construcción de documentos autoritativos del servidor
-    const serverNow = Timestamp.now();
     const endsAt = Timestamp.fromMillis(
       serverNow.toMillis() + payload.durationDays * 24 * 3600 * 1000
     );
@@ -246,6 +253,7 @@ export async function createDraftAuction(params: {
         responseBody,
         auctionId,
         serverNow,
+        writeMode: idemResolution.kind,
       });
     }
 
@@ -310,12 +318,20 @@ export async function updateDraftAuction(params: {
         : null;
     const prevSnap = prevRef ? await tx.get(prevRef) : null;
 
-    const replay = resolveIdempotencyReplay<SaveDraftResultBody>(idemSnap, {
+    const serverNow = Timestamp.now();
+    const idemResolution = resolveIdempotencyReplay<SaveDraftResultBody>(idemSnap, {
       actorUid: actor.uid,
       operation: 'update_draft',
       requestHash,
+      now: serverNow,
     });
-    if (replay) return replay;
+    if (idemResolution.kind === 'replay') {
+      return {
+        replayed: true,
+        statusCode: idemResolution.statusCode,
+        body: idemResolution.body,
+      };
+    }
 
     // 2. Validación de cuenta, propiedad e integridad ADV-05
     assertActiveUserAccountFromSnap(userSnap, actor);
@@ -409,7 +425,6 @@ export async function updateDraftAuction(params: {
     }
 
     // 3. Escritura atómica (Acción 4a)
-    const serverNow = Timestamp.now();
     const endsAt = Timestamp.fromMillis(
       serverNow.toMillis() + payload.durationDays * 24 * 3600 * 1000
     );
@@ -466,6 +481,7 @@ export async function updateDraftAuction(params: {
         responseBody,
         auctionId,
         serverNow,
+        writeMode: idemResolution.kind,
       });
     }
 

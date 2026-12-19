@@ -48,9 +48,12 @@ service cloud.firestore {
         && request.auth.token.email == 'stuntmanparts@gmail.com';
     }
 
-    // ADV-06: validación estructural, identidad, estado y claves permitidas (8 obligatorias + hasOnly(14))
-    // El backend selectivo valida además los 6 campos opcionales cuando están presentes.
-    function isValidActiveUserDoc(u, expectedUid) {
+    // Validación estructural core de cuenta activa en /users/{uid}
+    // (8 obligatorias + hasOnly(14) + identidad, rol, tipo de cuenta, estado activo y timestamps).
+    // Utilizada en Acción 2 (puja) para respetar el límite de 1.000 expresiones CEL, mientras que
+    // /auctions/{id}/bids/{bidId} y /auditLogs/log_bid_{bidId} (obligatorios en la misma operación
+    // atómica) ejecutan isActiveUserAccount() completo con validación de los 6 campos opcionales.
+    function isValidActiveUserCore(u, expectedUid) {
       return u.keys().hasAll([
           'uid', 'email', 'displayName', 'role', 'accountType', 'status', 'createdAt', 'updatedAt'
         ])
@@ -61,19 +64,37 @@ service cloud.firestore {
         ])
         && isValidId(u.uid)
         && u.uid == expectedUid
-        && u.status == 'active'
-        && u.role == 'user'
-        && u.accountType in ['standard', 'pro']
         && u.email is string && u.email.size() >= 3 && u.email.size() <= 160
         && u.displayName is string && u.displayName.size() >= 2 && u.displayName.size() <= 80
+        && u.role == 'user'
+        && u.accountType in ['standard', 'pro']
+        && u.status == 'active'
         && u.createdAt is timestamp
         && u.updatedAt is timestamp;
+    }
+
+    // ADV-06: validación estructural completa de cuenta activa en /users/{uid}
+    // (8 obligatorias + hasOnly(14) + validación de tipo y longitud de los 6 campos opcionales)
+    function isValidActiveUserDoc(u, expectedUid) {
+      return isValidActiveUserCore(u, expectedUid)
+        && isValidOptionalString(u, 'photoURL', 500)
+        && isValidOptionalString(u, 'phone', 30)
+        && isValidOptionalString(u, 'city', 80)
+        && isValidOptionalString(u, 'province', 80)
+        && isValidOptionalString(u, 'suspendedReason', 300)
+        && isValidOptionalString(u, 'lastAdminAuditLogId', 128);
     }
 
     function hasActiveUserDoc() {
       let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
       return exists(userPath)
         && isValidActiveUserDoc(get(userPath).data, request.auth.uid);
+    }
+
+    function hasActiveUserCoreDoc() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath)
+        && isValidActiveUserCore(get(userPath).data, request.auth.uid);
     }
 
     function isValidDelegatedAdminData(a, uid) {
@@ -124,10 +145,6 @@ service cloud.firestore {
 
     // ==================== HELPERS DE REGLAS DE NEGOCIO ====================
 
-    function hasPlatformSettings() {
-      return exists(/databases/$(database)/documents/platformSettings/config);
-    }
-
     // Fórmula anti-sniping exacta basada exclusivamente en request.time del servidor,
     // acotada por maxEndsAt (+60 min en nuevas subastas) o fallback retrocompatible (startsAt + 31d).
     function isValidBidEndsAtWithParams(existingData, incomingEndsAt, windowSec, extSec) {
@@ -157,21 +174,10 @@ service cloud.firestore {
     }
 
     function isValidBidEndsAt(existingData, incomingEndsAt) {
-      return hasPlatformSettings()
-        ? isValidBidEndsAtFromConfig(
-            existingData,
-            incomingEndsAt,
-            get(/databases/$(database)/documents/platformSettings/config).data
-          )
+      let cfgPath = /databases/$(database)/documents/platformSettings/config;
+      return exists(cfgPath)
+        ? isValidBidEndsAtFromConfig(existingData, incomingEndsAt, get(cfgPath).data)
         : isValidBidEndsAtWithParams(existingData, incomingEndsAt, 120, 120);
-    }
-
-    function hasAuctionPrivateDetails(auctionId) {
-      return exists(/databases/$(database)/documents/auctions/$(auctionId)/private/details);
-    }
-
-    function getAuctionReservePrice(auctionId) {
-      return get(/databases/$(database)/documents/auctions/$(auctionId)/private/details).data.reservePrice;
     }
 
     function isReservePriceMet(reservePrice, amount) {
@@ -180,9 +186,10 @@ service cloud.firestore {
 
     // Comprobación autoritativa del precio de reserva privado sin exponerlo a terceros
     function computeExpectedReserveMet(auctionId, hasReserve, amount) {
+      let privPath = /databases/$(database)/documents/auctions/$(auctionId)/private/details;
       return hasReserve
-        && hasAuctionPrivateDetails(auctionId)
-        && isReservePriceMet(getAuctionReservePrice(auctionId), amount);
+        && exists(privPath)
+        && isReservePriceMet(get(privPath).data.reservePrice, amount);
     }
 
     // ADV-03: exige creación real en la misma operación atómica (!exists && existsAfter + createdAt == request.time)
@@ -315,9 +322,8 @@ service cloud.firestore {
           && request.time < e.endsAt
           && request.auth.uid != e.sellerId
           && e.highestBidderId != request.auth.uid
-          && isActiveUserAccount()
+          && hasActiveUserCoreDoc()
           && d.highestBidderId == request.auth.uid
-          && d.highestBidderId.size() <= 128
           && d.highestBidderName is string && d.highestBidderName.size() >= 2 && d.highestBidderName.size() <= 80
           && d.bidCount is int && d.bidCount == e.bidCount + 1
           && d.currentBid is number

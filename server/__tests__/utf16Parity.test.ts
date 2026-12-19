@@ -19,11 +19,13 @@ const PROJECT_ID = 'autosubastas-utf16-parity';
 let testEnv: RulesTestEnvironment;
 
 beforeAll(async () => {
+  const [emuHost, emuPortRaw] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
+  const emuPort = Number(emuPortRaw) || 8080;
   testEnv = await initializeTestEnvironment({
     projectId: PROJECT_ID,
     firestore: {
-      host: '127.0.0.1',
-      port: 8080,
+      host: emuHost || '127.0.0.1',
+      port: emuPort,
       rules: readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8'),
     },
   });

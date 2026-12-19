@@ -74,7 +74,15 @@ export function createApiApp(options: CreateApiAppOptions): Express {
   };
   const concurrencyTracker = new InFlightConcurrencyTracker();
   const routeTimeoutMs = options.routeTimeoutMs ?? 15_000;
-  const appCheckMode = options.appCheckMode ?? resolveAppCheckEnforcementMode();
+  const appCheckMode =
+    options.appCheckMode !== undefined
+      ? resolveAppCheckEnforcementMode(options.appCheckMode, 'test')
+      : resolveAppCheckEnforcementMode();
+  const onAppCheckMonitorWarning =
+    options.onAppCheckMonitorWarning ??
+    ((reason: string) => {
+      console.warn(`[app-check:monitor] ${reason}`);
+    });
 
   // Cabeceras de endurecimiento y CORS estricto exclusivamente sobre /api/*
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
@@ -146,7 +154,7 @@ export function createApiApp(options: CreateApiAppOptions): Express {
       createVerifyAppCheckMiddleware({
         mode: appCheckMode,
         verifier: options.appCheckVerifier,
-        onMonitorWarning: options.onAppCheckMonitorWarning,
+        onMonitorWarning: onAppCheckMonitorWarning,
       }),
       createVerifyRequestAuthMiddleware(options.authVerifier),
       createAuctionRouter({
