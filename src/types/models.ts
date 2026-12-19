@@ -72,6 +72,10 @@ export const VALIDATION_LIMITS = {
   MIN_INCREMENT_MAX: 50000,
   ANTI_SNIPING_WINDOW_MAX: 600,
   ANTI_SNIPING_EXTENSION_MAX: 180,
+  MAX_AUCTION_DURATION_DAYS: 30,
+  MAX_DURATION_CLIENT_MARGIN_SECONDS: 120,
+  ANTI_SNIPING_MAX_EXTENSION_SECONDS: 3600,
+  LEGACY_ANTI_SNIPING_CAP_DAYS: 31,
 } as const;
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'stuntmanparts@gmail.com';
@@ -162,6 +166,7 @@ export interface Auction {
   cancelReason?: string;
   startsAt: Timestamp | Date;
   endsAt: Timestamp | Date;
+  maxEndsAt?: Timestamp | Date;
   createdAt: Timestamp | Date | null;
   updatedAt: Timestamp | Date | null;
   /** Solo en memoria cuando el entorno de desarrollo muestra lotes locales de muestra */

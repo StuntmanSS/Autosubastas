@@ -1,13 +1,14 @@
 import type { Timestamp } from 'firebase/firestore';
-import type {
-  Auction,
-  AuctionStatus,
-  DrivableStatus,
-  EngineStartStatus,
-  ItvStatus,
-  MechanicalStatus,
-  PickupCondition,
-  VehicleCategory,
+import {
+  VALIDATION_LIMITS,
+  type Auction,
+  type AuctionStatus,
+  type DrivableStatus,
+  type EngineStartStatus,
+  type ItvStatus,
+  type MechanicalStatus,
+  type PickupCondition,
+  type VehicleCategory,
 } from '../types/models';
 
 export const CATEGORY_LABELS: Record<VehicleCategory, string> = {
@@ -298,3 +299,326 @@ export function buildAuctionShareUrl(slugOrId: string): string {
   if (typeof window === 'undefined') return `/subasta/${slugOrId}`;
   return `${window.location.origin}/subasta/${slugOrId}`;
 }
+
+/**
+ * Calcula el vencimiento inicial de una subasta en milisegundos (precisión de segundo).
+ * Aplica un margen defensivo de 120s cuando durationDays === 30 para que leves desfases
+ * del reloj local del dispositivo no violen la regla estricta de 30 días en servidor.
+ */
+export function computeInitialAuctionEndsMs(nowMs: number, durationDays: number): number {
+  const safeDays = Math.min(
+    VALIDATION_LIMITS.MAX_AUCTION_DURATION_DAYS,
+    Math.max(1, Math.round(durationDays || 7))
+  );
+  const rawDurationMs = safeDays * 24 * 3600 * 1000;
+  const marginMs =
+    safeDays === VALIDATION_LIMITS.MAX_AUCTION_DURATION_DAYS
+      ? VALIDATION_LIMITS.MAX_DURATION_CLIENT_MARGIN_SECONDS * 1000
+      : 0;
+  return Math.floor((nowMs + rawDurationMs - marginMs) / 1000) * 1000;
+}
+
+/**
+ * Calcula el techo máximo inmutable de anti-sniping (+60 min sobre el vencimiento inicial).
+ */
+export function computeMaxEndsAtMs(initialEndsMs: number): number {
+  return initialEndsMs + VALIDATION_LIMITS.ANTI_SNIPING_MAX_EXTENSION_SECONDS * 1000;
+}
+
+/**
+ * Resuelve el techo efectivo de anti-sniping para una subasta:
+ * - Si tiene maxEndsAt (subastas nuevas): usa maxEndsAt.
+ * - Si carece de maxEndsAt (documentos históricos): aplica el fallback startsAt + 31 días.
+ */
+export function resolveAntiSnipingCapMs(
+  auction: Pick<Auction, 'startsAt' | 'maxEndsAt'>
+): number {
+  if (auction.maxEndsAt) {
+    const explicitCapMs = toDate(auction.maxEndsAt).getTime();
+    if (explicitCapMs > 0) return explicitCapMs;
+  }
+  return (
+    toDate(auction.startsAt).getTime() +
+    VALIDATION_LIMITS.LEGACY_ANTI_SNIPING_CAP_DAYS * 24 * 3600 * 1000
+  );
+}
+
+export interface BoundedBidEndsAtResult {
+  nextEndsAtMs: number;
+  extended: boolean;
+  extensionSeconds: number;
+  capMs: number;
+  reachedCap: boolean;
+}
+
+/**
+ * Calcula el nuevo endsAt en una puja respetando la ventana anti-sniping y el techo
+ * máximo (maxEndsAt o fallback legado startsAt + 31d), replicando exactamente firestore.rules.
+ */
+export function computeBoundedBidEndsAtMs(params: {
+  startsAtMs: number;
+  endsAtMs: number;
+  maxEndsAtMs?: number | null;
+  nowMs: number;
+  windowSec: number;
+  extSec: number;
+  forceSnipingOverride?: boolean;
+}): BoundedBidEndsAtResult {
+  const { startsAtMs, endsAtMs, maxEndsAtMs, nowMs, windowSec, extSec, forceSnipingOverride } =
+    params;
+  const capMs =
+    typeof maxEndsAtMs === 'number' && maxEndsAtMs > 0
+      ? maxEndsAtMs
+      : startsAtMs + VALIDATION_LIMITS.LEGACY_ANTI_SNIPING_CAP_DAYS * 24 * 3600 * 1000;
+
+  const remainingMs = endsAtMs - nowMs;
+  const inSnipingWindow =
+    typeof forceSnipingOverride === 'boolean'
+      ? forceSnipingOverride && windowSec > 0 && extSec > 0
+      : windowSec > 0 && extSec > 0 && remainingMs <= windowSec * 1000;
+
+  if (!inSnipingWindow) {
+    return {
+      nextEndsAtMs: endsAtMs,
+      extended: false,
+      extensionSeconds: 0,
+      capMs,
+      reachedCap: endsAtMs >= capMs,
+    };
+  }
+
+  if (endsAtMs >= capMs) {
+    return {
+      nextEndsAtMs: endsAtMs,
+      extended: false,
+      extensionSeconds: 0,
+      capMs,
+      reachedCap: true,
+    };
+  }
+
+  const candidateEndsAtMs = endsAtMs + extSec * 1000;
+  const nextEndsAtMs = candidateEndsAtMs > capMs ? capMs : candidateEndsAtMs;
+  const extensionSeconds = Math.max(0, Math.round((nextEndsAtMs - endsAtMs) / 1000));
+
+  return {
+    nextEndsAtMs,
+    extended: nextEndsAtMs > endsAtMs,
+    extensionSeconds,
+    capMs,
+    reachedCap: nextEndsAtMs >= capMs,
+  };
+}
+
+export interface TimestampParts {
+  seconds: number;
+  nanoseconds: number;
+}
+
+export function toTimestampParts(
+  value: Timestamp | Date | TimestampParts | null | undefined
+): TimestampParts {
+  if (!value) return { seconds: 0, nanoseconds: 0 };
+  if (
+    typeof value === 'object' &&
+    'seconds' in value &&
+    'nanoseconds' in value &&
+    typeof value.seconds === 'number' &&
+    typeof value.nanoseconds === 'number'
+  ) {
+    return { seconds: value.seconds, nanoseconds: value.nanoseconds };
+  }
+  const ms = toDate(value as Timestamp | Date).getTime();
+  const seconds = Math.floor(ms / 1000);
+  const nanoseconds = Math.round((ms - seconds * 1000) * 1_000_000);
+  return { seconds, nanoseconds };
+}
+
+export function compareTimestampParts(a: TimestampParts, b: TimestampParts): number {
+  if (a.seconds !== b.seconds) {
+    return a.seconds < b.seconds ? -1 : 1;
+  }
+  if (a.nanoseconds !== b.nanoseconds) {
+    return a.nanoseconds < b.nanoseconds ? -1 : 1;
+  }
+  return 0;
+}
+
+export function addSecondsToTimestampParts(
+  base: TimestampParts,
+  deltaSeconds: number
+): TimestampParts {
+  return {
+    seconds: base.seconds + Math.trunc(deltaSeconds),
+    nanoseconds: base.nanoseconds,
+  };
+}
+
+export function resolveAntiSnipingCapParts(
+  auction: Pick<Auction, 'startsAt' | 'maxEndsAt'>
+): { capParts: TimestampParts; hasExplicitMaxEndsAt: boolean } {
+  if (auction.maxEndsAt) {
+    const explicit = toTimestampParts(auction.maxEndsAt);
+    if (explicit.seconds > 0 || explicit.nanoseconds > 0) {
+      return { capParts: explicit, hasExplicitMaxEndsAt: true };
+    }
+  }
+  const startsParts = toTimestampParts(auction.startsAt);
+  return {
+    capParts: addSecondsToTimestampParts(
+      startsParts,
+      VALIDATION_LIMITS.LEGACY_ANTI_SNIPING_CAP_DAYS * 86400
+    ),
+    hasExplicitMaxEndsAt: false,
+  };
+}
+
+export interface BoundedBidEndsAtTimestampResult {
+  nextEndsAtParts: TimestampParts;
+  capParts: TimestampParts;
+  inSnipingWindow: boolean;
+  extended: boolean;
+  clampedToCap: boolean;
+  extensionSeconds: number;
+  reachedCap: boolean;
+}
+
+/**
+ * Calcula el nuevo endsAt preservando la precisión exacta de nanosegundos de Firestore
+ * Timestamp, replicando exactamente isValidBidEndsAt en firestore.rules tanto para
+ * subastas con maxEndsAt como para subastas históricas (fallback startsAt + 31 días).
+ */
+export function computeBoundedBidEndsAtTimestamp(params: {
+  startsAt: Timestamp | Date | TimestampParts;
+  endsAt: Timestamp | Date | TimestampParts;
+  maxEndsAt?: Timestamp | Date | TimestampParts | null;
+  nowMs: number;
+  windowSec: number;
+  extSec: number;
+  forceSnipingOverride?: boolean;
+}): BoundedBidEndsAtTimestampResult {
+  const { startsAt, endsAt, maxEndsAt, nowMs, windowSec, extSec, forceSnipingOverride } = params;
+  const endsParts = toTimestampParts(endsAt);
+  const { capParts } = resolveAntiSnipingCapParts({
+    startsAt: startsAt as Timestamp | Date,
+    maxEndsAt: (maxEndsAt ?? undefined) as Timestamp | Date | undefined,
+  });
+
+  const nowParts = toTimestampParts(new Date(nowMs));
+  const windowLimitParts = addSecondsToTimestampParts(nowParts, windowSec);
+  const inSnipingWindow =
+    typeof forceSnipingOverride === 'boolean'
+      ? forceSnipingOverride && windowSec > 0 && extSec > 0
+      : windowSec > 0 && extSec > 0 && compareTimestampParts(endsParts, windowLimitParts) <= 0;
+
+  const alreadyAtOrPastCap = compareTimestampParts(endsParts, capParts) >= 0;
+
+  if (!inSnipingWindow) {
+    return {
+      nextEndsAtParts: endsParts,
+      capParts,
+      inSnipingWindow: false,
+      extended: false,
+      clampedToCap: false,
+      extensionSeconds: 0,
+      reachedCap: alreadyAtOrPastCap,
+    };
+  }
+
+  if (alreadyAtOrPastCap) {
+    return {
+      nextEndsAtParts: endsParts,
+      capParts,
+      inSnipingWindow: true,
+      extended: false,
+      clampedToCap: false,
+      extensionSeconds: 0,
+      reachedCap: true,
+    };
+  }
+
+  const candidateParts = addSecondsToTimestampParts(endsParts, extSec);
+  const clampedToCap = compareTimestampParts(candidateParts, capParts) > 0;
+  const nextEndsAtParts = clampedToCap ? capParts : candidateParts;
+  const diffSec =
+    nextEndsAtParts.seconds -
+    endsParts.seconds +
+    (nextEndsAtParts.nanoseconds - endsParts.nanoseconds) / 1_000_000_000;
+  const extensionSeconds = Math.max(0, Math.round(diffSec));
+
+  return {
+    nextEndsAtParts,
+    capParts,
+    inSnipingWindow: true,
+    extended: true,
+    clampedToCap,
+    extensionSeconds,
+    reachedCap: compareTimestampParts(nextEndsAtParts, capParts) >= 0,
+  };
+}
+
+export interface BidRetryCandidate {
+  forceReserveMet: boolean;
+  forceSnipingOverride?: boolean;
+}
+
+/**
+ * Construye candidatos de reintento deterministas tras un PERMISSION_DENIED en puja,
+ * basándose en la decisión de ventana anti-sniping realmente enviada en el primer intento
+ * para evitar repetir el mismo intento fallido cuando el reloj local cruza la frontera.
+ */
+export function buildBidRetryCandidates(params: {
+  hasReserve: boolean;
+  reserveMet: boolean;
+  firstAttemptInSnipingWindow: boolean | null;
+  firstAttemptNearBoundary: boolean;
+  canStillExtend: boolean;
+}): BidRetryCandidate[] {
+  const {
+    hasReserve,
+    reserveMet,
+    firstAttemptInSnipingWindow,
+    firstAttemptNearBoundary,
+    canStillExtend,
+  } = params;
+
+  const needsReserveProbe = hasReserve && !reserveMet;
+  const canRetryOppositeSniping =
+    firstAttemptInSnipingWindow !== null && firstAttemptNearBoundary && canStillExtend;
+
+  const candidates: BidRetryCandidate[] = [];
+
+  if (needsReserveProbe) {
+    candidates.push({
+      forceReserveMet: true,
+      ...(canRetryOppositeSniping
+        ? { forceSnipingOverride: firstAttemptInSnipingWindow }
+        : {}),
+    });
+  }
+
+  if (canRetryOppositeSniping) {
+    const oppositeWindow = !firstAttemptInSnipingWindow;
+    candidates.push({
+      forceReserveMet: hasReserve ? reserveMet : false,
+      forceSnipingOverride: oppositeWindow,
+    });
+    if (needsReserveProbe) {
+      candidates.push({
+        forceReserveMet: true,
+        forceSnipingOverride: oppositeWindow,
+      });
+    }
+  }
+
+  return candidates;
+}
+
+export function hasReachedAntiSnipingCap(
+  auction: Pick<Auction, 'startsAt' | 'endsAt' | 'maxEndsAt'>
+): boolean {
+  const endsParts = toTimestampParts(auction.endsAt);
+  const { capParts } = resolveAntiSnipingCapParts(auction);
+  return compareTimestampParts(endsParts, capParts) >= 0;
+}
+

@@ -26,11 +26,16 @@ import {
   OperationType,
 } from '../lib/firebase';
 import {
+  buildBidRetryCandidates,
+  compareTimestampParts,
+  computeBoundedBidEndsAtTimestamp,
   formatPublicBidderName,
   generateSafeId,
-  generateSlug,
+  hasReachedAntiSnipingCap,
   isValidPickupCondition,
   toDate,
+  toTimestampParts,
+  type TimestampParts,
 } from '../lib/format';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
@@ -57,7 +62,6 @@ import {
   type VehicleCategory,
   type WatchlistItem,
 } from '../types/models';
-import { isValidYouTubeVideoId } from '../lib/youtube';
 
 // ==================== AUTENTICACIÓN, ROLES Y USUARIOS ====================
 
@@ -464,12 +468,19 @@ export async function placeAtomicBid(params: {
   const bidderPublicName = formatPublicBidderName(userAccount.displayName);
   const { windowSec, extSec } = getNormalizedAntiSnipingParams(settings);
 
+  let firstAttemptInSnipingWindow: boolean | null = null;
+  let firstAttemptNearBoundary = false;
+  let firstAttemptCanStillExtend = false;
+  let firstAttemptEndsAtParts: TimestampParts | null = null;
+
   const executeAttempt = async (options: {
     forceReserveMet?: boolean;
     forceSnipingOverride?: boolean;
+    isInitialAttempt?: boolean;
   }): Promise<{ newBidId: string; extended: boolean; extensionSeconds: number; reserveMet: boolean }> => {
     const bidId = generateSafeId('bid');
     let extended = false;
+    let appliedExtensionSeconds = 0;
     let finalReserveMet = false;
 
     await runTransaction(db, async (tx) => {
@@ -488,10 +499,18 @@ export async function placeAtomicBid(params: {
       if (auction.sellerId === user.uid) {
         throw new Error('No puedes pujar en un vehículo publicado por ti mismo.');
       }
+      if (auction.highestBidderId && auction.highestBidderId === user.uid) {
+        throw new Error('Ya tienes la puja más alta en esta subasta.');
+      }
 
       const nowMs = Date.now();
+      const startsAtMs = toDate(auction.startsAt).getTime();
+      if (nowMs < startsAtMs) {
+        throw new Error('Esta subasta todavía no ha comenzado.');
+      }
       const endsAtDate = toDate(auction.endsAt);
-      const remainingMs = endsAtDate.getTime() - nowMs;
+      const endsAtMs = endsAtDate.getTime();
+      const remainingMs = endsAtMs - nowMs;
       if (remainingMs <= 0) {
         throw new Error('El tiempo de esta subasta ha concluido.');
       }
@@ -507,19 +526,38 @@ export async function placeAtomicBid(params: {
         );
       }
 
-      // Fórmula anti-sniping unificada con firestore.rules (validada en servidor contra request.time)
-      const inSnipingWindow =
-        typeof options.forceSnipingOverride === 'boolean'
-          ? options.forceSnipingOverride && windowSec > 0 && extSec > 0
-          : windowSec > 0 && extSec > 0 && remainingMs <= windowSec * 1000;
+      // Fórmula anti-sniping unificada con firestore.rules y acotada por maxEndsAt (o fallback legado startsAt + 31d),
+      // preservando la precisión exacta de nanosegundos de los Timestamp originales.
+      const bounded = computeBoundedBidEndsAtTimestamp({
+        startsAt: auction.startsAt,
+        endsAt: auction.endsAt,
+        maxEndsAt: auction.maxEndsAt ?? null,
+        nowMs,
+        windowSec,
+        extSec,
+        forceSnipingOverride: options.forceSnipingOverride,
+      });
 
-      let nextEndsAt: Timestamp | Date = auction.endsAt;
-      if (inSnipingWindow) {
-        nextEndsAt = Timestamp.fromMillis(endsAtDate.getTime() + extSec * 1000);
-        extended = true;
-      } else {
-        extended = false;
+      if (options.isInitialAttempt) {
+        const endsAtParts = toTimestampParts(auction.endsAt);
+        const canStillExtendInTx = compareTimestampParts(endsAtParts, bounded.capParts) < 0;
+        firstAttemptEndsAtParts = endsAtParts;
+        firstAttemptInSnipingWindow = bounded.inSnipingWindow;
+        firstAttemptCanStillExtend = canStillExtendInTx;
+        firstAttemptNearBoundary =
+          canStillExtendInTx &&
+          windowSec > 0 &&
+          extSec > 0 &&
+          Math.abs(remainingMs - windowSec * 1000) <= 20000;
       }
+
+      const nextEndsAt: Timestamp | Date = !bounded.extended
+        ? auction.endsAt
+        : bounded.clampedToCap && auction.maxEndsAt instanceof Timestamp
+          ? auction.maxEndsAt
+          : new Timestamp(bounded.nextEndsAtParts.seconds, bounded.nextEndsAtParts.nanoseconds);
+      extended = bounded.extended;
+      appliedExtensionSeconds = bounded.extensionSeconds;
 
       // Estado de reserva verificado en servidor contra /auctions/{id}/private/details
       finalReserveMet = !auction.hasReserve
@@ -598,13 +636,13 @@ export async function placeAtomicBid(params: {
     return {
       newBidId: bidId,
       extended,
-      extensionSeconds: extended ? extSec : 0,
+      extensionSeconds: appliedExtensionSeconds,
       reserveMet: finalReserveMet,
     };
   };
 
   try {
-    return await executeAttempt({ forceReserveMet: false });
+    return await executeAttempt({ forceReserveMet: false, isInitialAttempt: true });
   } catch (firstErr) {
     if (!isPermissionDeniedError(firstErr)) {
       throw firstErr;
@@ -614,31 +652,33 @@ export async function placeAtomicBid(params: {
     // o leve desfase de reloj del dispositivo en el borde de la ventana anti-sniping).
     const snap = await getDoc(auctionRef).catch(() => null);
     const current = snap?.exists() ? (snap.data() as Auction) : null;
-    if (!current || current.status !== 'active' || current.sellerId === user.uid) {
+    const retryCheckNowMs = Date.now();
+    if (
+      !current ||
+      current.status !== 'active' ||
+      current.sellerId === user.uid ||
+      current.highestBidderId === user.uid ||
+      retryCheckNowMs < toDate(current.startsAt).getTime() ||
+      retryCheckNowMs >= toDate(current.endsAt).getTime()
+    ) {
       handleFirestoreError(firstErr, OperationType.WRITE, `auctions/${auctionId}/bids`);
     }
 
-    const remainingMs = toDate(current.endsAt).getTime() - Date.now();
-    const nearSnipingBoundary =
-      windowSec > 0 && extSec > 0 && Math.abs(remainingMs - windowSec * 1000) <= 20000;
-    const defaultInWindow = windowSec > 0 && extSec > 0 && remainingMs <= windowSec * 1000;
+    const sameEndsAtAsFirstAttempt =
+      firstAttemptEndsAtParts !== null &&
+      compareTimestampParts(toTimestampParts(current.endsAt), firstAttemptEndsAtParts) === 0;
+    const canStillExtendNow =
+      firstAttemptCanStillExtend &&
+      sameEndsAtAsFirstAttempt &&
+      !hasReachedAntiSnipingCap(current);
 
-    const candidates: Array<{ forceReserveMet: boolean; forceSnipingOverride?: boolean }> = [];
-    if (current.hasReserve && !current.reserveMet) {
-      candidates.push({ forceReserveMet: true });
-    }
-    if (nearSnipingBoundary) {
-      candidates.push({
-        forceReserveMet: current.hasReserve ? current.reserveMet : false,
-        forceSnipingOverride: !defaultInWindow,
-      });
-      if (current.hasReserve && !current.reserveMet) {
-        candidates.push({
-          forceReserveMet: true,
-          forceSnipingOverride: !defaultInWindow,
-        });
-      }
-    }
+    const candidates = buildBidRetryCandidates({
+      hasReserve: current.hasReserve,
+      reserveMet: current.reserveMet,
+      firstAttemptInSnipingWindow,
+      firstAttemptNearBoundary: firstAttemptNearBoundary && sameEndsAtAsFirstAttempt,
+      canStillExtend: canStillExtendNow,
+    });
 
     let lastError: unknown = firstErr;
     for (const candidate of candidates) {
@@ -757,152 +797,301 @@ export interface SubmitVehicleInput {
   publishImmediatelyAsAdmin?: boolean;
 }
 
-function buildSnapshotPayloadFromAuction(
-  auction: Pick<
-    Auction,
-    | 'id'
-    | 'version'
-    | 'previousVersionId'
-    | 'title'
-    | 'make'
-    | 'model'
-    | 'year'
-    | 'mileageKm'
-    | 'category'
-    | 'fuel'
-    | 'transmission'
-    | 'powerHp'
-    | 'exteriorColor'
-    | 'location'
-    | 'province'
-    | 'description'
-    | 'highlights'
-    | 'coverImage'
-    | 'galleryImages'
-    | 'youtubeVideoId'
-    | 'itvStatus'
-    | 'mechanicalStatus'
-    | 'engineStartStatus'
-    | 'drivableStatus'
-    | 'pickupCondition'
-    | 'conditionNotes'
-    | 'startingPrice'
-    | 'minIncrement'
-    | 'hasReserve'
-    | 'sellerId'
-    | 'sellerDeclarationAccepted'
-    | 'sellerDeclarationUserId'
-  >,
-  approvedBy: string,
-  approvedByName: string
-) {
-  return {
-    auctionId: auction.id,
-    version: auction.version || 1,
-    previousVersionId: auction.previousVersionId || '',
-    title: auction.title,
-    make: auction.make,
-    model: auction.model,
-    year: auction.year,
-    mileageKm: auction.mileageKm,
-    category: auction.category,
-    fuel: auction.fuel,
-    transmission: auction.transmission,
-    powerHp: auction.powerHp,
-    exteriorColor: auction.exteriorColor,
-    location: auction.location,
-    province: auction.province,
-    description: auction.description,
-    highlights: auction.highlights,
-    coverImage: auction.coverImage,
-    galleryImages: auction.galleryImages,
-    youtubeVideoId: auction.youtubeVideoId || '',
-    itvStatus: auction.itvStatus || 'desconocido',
-    mechanicalStatus: auction.mechanicalStatus || 'desconocido',
-    engineStartStatus: auction.engineStartStatus || 'no_comprobado',
-    drivableStatus: auction.drivableStatus || 'no_comprobado',
-    pickupCondition: (() => {
-      if (!isValidPickupCondition(auction.pickupCondition)) {
-        throw new Error(
-          'El anuncio no tiene definidas las condiciones de recogida y transporte y no puede aprobarse sin completar este campo.'
-        );
-      }
-      return auction.pickupCondition;
-    })(),
-    conditionNotes: auction.conditionNotes || '',
-    startingPrice: auction.startingPrice,
-    minIncrement: auction.minIncrement,
-    hasReserve: auction.hasReserve,
-    sellerId: auction.sellerId,
-    sellerDeclarationAccepted: Boolean(auction.sellerDeclarationAccepted),
-    sellerDeclarationUserId: auction.sellerDeclarationUserId || '',
-    approvedBy,
-    approvedByName: approvedByName.trim().slice(0, 80) || 'Administración',
-    approvedAt: serverTimestamp(),
-  };
+// ==================== CLIENTE HTTP BACKEND SELECTIVO + IDEMPOTENCIA ====================
+
+const inMemoryIdempotencyKeys = new Map<string, string>();
+const IDEM_STORAGE_PREFIX = 'turbo_idem_v1:';
+
+function resolveBackendApiBaseUrl(): string {
+  const raw =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
+      : '';
+  return raw.trim().replace(/\/+$/, '');
 }
 
-function normalizeVehicleFields(input: SubmitVehicleInput) {
-  const cleanHighlights = input.highlights
-    .map((h) => h.trim().slice(0, VALIDATION_LIMITS.HIGHLIGHT_MAX_LEN))
-    .filter(Boolean)
-    .slice(0, VALIDATION_LIMITS.HIGHLIGHTS_MAX_COUNT);
+function stableHashHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((h1 >>> 0) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
 
-  const cleanGallery = input.galleryImages
-    .map((img) => img.trim().slice(0, 1000))
-    .filter(Boolean)
-    .slice(0, VALIDATION_LIMITS.GALLERY_MAX_COUNT);
+function getOrCreateOperationIdempotencyKey(fingerprint: string): string {
+  const existingMem = inMemoryIdempotencyKeys.get(fingerprint);
+  if (existingMem) return existingMem;
 
-  const cleanYoutubeId = (input.youtubeVideoId || '').trim();
-  if (cleanYoutubeId && !isValidYouTubeVideoId(cleanYoutubeId)) {
-    throw new Error('El identificador del vídeo de YouTube no es válido.');
+  const storageKey = `${IDEM_STORAGE_PREFIX}${fingerprint}`;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const existingStored = window.sessionStorage.getItem(storageKey);
+      if (existingStored && /^[a-zA-Z0-9_-]{1,128}$/.test(existingStored)) {
+        inMemoryIdempotencyKeys.set(fingerprint, existingStored);
+        return existingStored;
+      }
+    }
+  } catch {
+    // sessionStorage puede no estar disponible en modo privado estricto
   }
 
-  const durationDays = Math.min(30, Math.max(1, Math.round(input.durationDays || 7)));
-  const startsAt = Timestamp.fromDate(new Date());
-  const endsAt = Timestamp.fromDate(new Date(Date.now() + durationDays * 24 * 3600 * 1000));
-  const hasValidReserve = Boolean(input.hasReserve && input.reservePrice > 0);
-  const finalReservePrice = hasValidReserve ? Math.max(1, Math.round(input.reservePrice)) : 0;
+  const created =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `idem_${crypto.randomUUID().replace(/-/g, '')}`
+      : generateSafeId('idem');
+
+  inMemoryIdempotencyKeys.set(fingerprint, created);
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(storageKey, created);
+    }
+  } catch {
+    // Fallback seguro solo en memoria
+  }
+  return created;
+}
+
+function clearOperationIdempotencyKey(fingerprint: string): void {
+  inMemoryIdempotencyKeys.delete(fingerprint);
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(`${IDEM_STORAGE_PREFIX}${fingerprint}`);
+    }
+  } catch {
+    // Ignorar errores de almacenamiento
+  }
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface BackendErrorPayload {
+  error?: string;
+  code?: string;
+  retryable?: boolean;
+}
+
+interface OperationRecoveryResponse {
+  recovered: boolean;
+  operation: string;
+  auctionId: string;
+  slug?: string;
+  status?: string;
+}
+
+async function fetchBackendOperationRecovery(params: {
+  user: User;
+  auctionId: string;
+  op: 'draft' | 'submit' | 'approve' | 'reject' | 'cancel';
+}): Promise<OperationRecoveryResponse | null> {
+  try {
+    const token = await params.user.getIdToken();
+    const baseUrl = resolveBackendApiBaseUrl();
+    const response = await fetch(
+      `${baseUrl}/api/auctions/${encodeURIComponent(params.auctionId)}/operation-state?op=${encodeURIComponent(params.op)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    if (!response.ok) return null;
+    const data = (await response.json()) as OperationRecoveryResponse;
+    return data && data.recovered === true ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function callSelectiveBackendWithIdempotency<T>(params: {
+  method: 'POST' | 'PUT';
+  path: string;
+  body: Record<string, unknown>;
+  user: User;
+  operationFingerprint: string;
+  recovery?: {
+    auctionId: string;
+    op: 'draft' | 'submit' | 'approve' | 'reject' | 'cancel';
+    mapRecovered: (rec: OperationRecoveryResponse) => T | null;
+  };
+}): Promise<T> {
+  const { method, path, body, user, operationFingerprint, recovery } = params;
+  const baseUrl = resolveBackendApiBaseUrl();
+  const url = `${baseUrl}${path}`;
+  const idempotencyKey = getOrCreateOperationIdempotencyKey(operationFingerprint);
+  const serializedBody = JSON.stringify(body);
+  const maxAttempts = 3;
+  let refreshedTokenOnce = false;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let response: Response;
+    try {
+      const idToken = await user.getIdToken(refreshedTokenOnce);
+      response = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: serializedBody,
+      });
+    } catch {
+      if (attempt < maxAttempts) {
+        await delayMs(attempt * 350);
+        continue;
+      }
+      if (recovery) {
+        const recovered = await fetchBackendOperationRecovery({
+          user,
+          auctionId: recovery.auctionId,
+          op: recovery.op,
+        });
+        if (recovered) {
+          const mapped = recovery.mapRecovered(recovered);
+          if (mapped !== null) {
+            clearOperationIdempotencyKey(operationFingerprint);
+            return mapped;
+          }
+        }
+      }
+      throw new Error(
+        'Error de conexión con el servidor. Puedes reintentar de forma segura sin duplicar la operación.'
+      );
+    }
+
+    let parsed: unknown = null;
+    try {
+      parsed = await response.json();
+    } catch {
+      parsed = null;
+    }
+
+    if (response.ok) {
+      clearOperationIdempotencyKey(operationFingerprint);
+      return parsed as T;
+    }
+
+    const errPayload = (parsed && typeof parsed === 'object' ? parsed : {}) as BackendErrorPayload;
+    const errorCode = errPayload.code || '';
+    const errorMessage =
+      errPayload.error || `Error del servidor (HTTP ${response.status}) al procesar la operación.`;
+
+    // Si el token expiró justo en vuelo, refrescamos una vez con la misma Idempotency-Key
+    if (response.status === 401 && errorCode === 'AUTH_INVALID' && !refreshedTokenOnce) {
+      refreshedTokenOnce = true;
+      continue;
+    }
+
+    // Reintento automático acotado ante contención (503 TRANSACTION_ABORTED), 503 temporal o 504
+    const isRetryableHttp =
+      response.status === 504 ||
+      (response.status === 503 &&
+        (errorCode === 'TRANSACTION_ABORTED' ||
+          errorCode === 'SERVICE_UNAVAILABLE' ||
+          errorCode === 'CONCURRENCY_LIMIT_EXCEEDED' ||
+          errPayload.retryable === true));
+
+    if (isRetryableHttp && attempt < maxAttempts) {
+      const retryAfterHeader = Number(response.headers.get('Retry-After'));
+      const waitMs =
+        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+          ? Math.min(2500, retryAfterHeader * 1000)
+          : attempt * 400;
+      await delayMs(waitMs);
+      continue;
+    }
+
+    // Recuperación segura por auctionId estable si se perdió la Idempotency-Key tras una recarga
+    if (
+      response.status === 409 &&
+      recovery &&
+      (errorCode === 'AUCTION_ALREADY_EXISTS' ||
+        errorCode === 'AUDIT_LOG_ALREADY_EXISTS' ||
+        errorCode === 'INVALID_STATE_TRANSITION')
+    ) {
+      const recovered = await fetchBackendOperationRecovery({
+        user,
+        auctionId: recovery.auctionId,
+        op: recovery.op,
+      });
+      if (recovered) {
+        const mapped = recovery.mapRecovered(recovered);
+        if (mapped !== null) {
+          clearOperationIdempotencyKey(operationFingerprint);
+          return mapped;
+        }
+      }
+    }
+
+    // Errores definitivos 4xx (no reintentables) liberan la clave de idempotencia
+    if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+      clearOperationIdempotencyKey(operationFingerprint);
+    }
+
+    throw new Error(errorMessage);
+  }
+
+  throw new Error('No se pudo completar la operación tras varios reintentos.');
+}
+
+function buildBackendVehiclePayload(
+  input: SubmitVehicleInput,
+  auctionId: string
+): Record<string, unknown> {
+  const cleanHighlights = input.highlights.map((h) => h.trim()).filter(Boolean);
+  const cleanGallery = input.galleryImages.map((img) => img.trim()).filter(Boolean);
+  const hasValidReserve = Boolean(input.hasReserve);
+  const reservePrice = hasValidReserve ? Math.round(input.reservePrice) : 0;
 
   return {
-    title: (input.title.trim() || `${input.year} ${input.make} ${input.model}`).slice(
-      0,
-      VALIDATION_LIMITS.TITLE_MAX
-    ),
-    make: input.make.trim().slice(0, VALIDATION_LIMITS.MAKE_MAX),
-    model: input.model.trim().slice(0, VALIDATION_LIMITS.MODEL_MAX),
+    auctionId,
+    title: input.title.trim() || `${input.year} ${input.make} ${input.model}`,
+    make: input.make.trim(),
+    model: input.model.trim(),
     year: Math.round(input.year),
-    mileageKm: Math.max(0, Math.round(input.mileageKm)),
+    mileageKm: Math.round(input.mileageKm),
     category: input.category,
-    fuel: input.fuel.trim().slice(0, 40),
-    transmission: input.transmission.trim().slice(0, 40),
-    powerHp: Math.max(1, Math.round(input.powerHp)),
-    exteriorColor: (input.exteriorColor.trim() || 'No especificado').slice(0, 40),
-    location: input.location.trim().slice(0, 80),
-    province: input.province.trim().slice(0, 60),
-    description: input.description.trim().slice(0, VALIDATION_LIMITS.DESCRIPTION_MAX),
+    fuel: input.fuel.trim(),
+    transmission: input.transmission.trim(),
+    powerHp: Math.round(input.powerHp),
+    exteriorColor: input.exteriorColor.trim() || 'No especificado',
+    location: input.location.trim(),
+    province: input.province.trim(),
+    description: input.description.trim(),
     highlights: cleanHighlights,
     galleryImages: cleanGallery,
-    youtubeVideoId: cleanYoutubeId,
+    youtubeVideoId: (input.youtubeVideoId || '').trim(),
     itvStatus: input.itvStatus,
     mechanicalStatus: input.mechanicalStatus,
     engineStartStatus: input.engineStartStatus,
     drivableStatus: input.drivableStatus,
     pickupCondition: input.pickupCondition,
-    conditionNotes: (input.conditionNotes || '').trim().slice(0, VALIDATION_LIMITS.CONDITION_NOTES_MAX),
-    version: Math.max(1, Math.round(input.version || 1)),
+    conditionNotes: (input.conditionNotes || '').trim(),
+    sellerDeclarationAccepted: Boolean(input.sellerDeclarationAccepted),
+    version: Math.round(input.version || 1),
     previousVersionId: (input.previousVersionId || '').trim(),
     startingPrice: Math.round(input.startingPrice),
     minIncrement: Math.round(input.minIncrement),
+    durationDays: Math.round(input.durationDays || 7),
     hasReserve: hasValidReserve,
-    reservePrice: finalReservePrice,
-    startsAt,
-    endsAt,
+    reservePrice,
+    vin: (input.vin || '').trim().toUpperCase(),
+    registrationPlate: (input.registrationPlate || '').trim().toUpperCase(),
+    sellerPhone: (input.sellerPhone || '').trim(),
+    publishImmediatelyAsAdmin: Boolean(input.publishImmediatelyAsAdmin),
   };
 }
 
 /**
- * Guarda o actualiza un anuncio en estado borrador ('draft').
+ * Guarda o actualiza un anuncio en estado borrador ('draft') a través del backend selectivo.
  * Solo en estado borrador el vendedor podrá modificar todos los campos, fotos y vídeo.
  */
 export async function saveDraftAuction(
@@ -914,148 +1103,31 @@ export async function saveDraftAuction(
     throw new Error('Tu cuenta está suspendida y no puede crear borradores.');
   }
 
-  const normalized = normalizeVehicleFields(input);
-  if (normalized.galleryImages.length === 0) {
-    throw new Error('Sube al menos una fotografía antes de guardar el borrador en Firestore.');
-  }
-  if (normalized.description.length < VALIDATION_LIMITS.DESCRIPTION_MIN) {
-    throw new Error('La descripción debe tener al menos 20 caracteres para guardar el borrador.');
-  }
-
   const auctionId =
     input.auctionId && VALIDATION_LIMITS.ID_PATTERN.test(input.auctionId)
       ? input.auctionId
       : generateSafeId('lot');
-  const auctionRef = doc(db, 'auctions', auctionId);
-  const privateRef = doc(db, 'auctions', auctionId, 'private', 'details');
-  const existingSnap = input.isExistingDraft ? await getDoc(auctionRef) : null;
-  const isUpdate = Boolean(existingSnap && existingSnap.exists());
+  const payload = buildBackendVehiclePayload(input, auctionId);
+  const isUpdate = Boolean(input.isExistingDraft);
+  const fingerprint = `${isUpdate ? 'update_draft' : 'create_draft'}:${auctionId}:${stableHashHex(
+    JSON.stringify(payload)
+  )}`;
 
-  if (isUpdate && (existingSnap!.data() as Auction).status !== 'draft') {
-    throw new Error('Este anuncio ya fue enviado a revisión y se encuentra congelado.');
-  }
-
-  const slug = isUpdate
-    ? (existingSnap!.data() as Auction).slug
-    : generateSlug(normalized.make, normalized.model, normalized.year, auctionId.slice(-5));
-
-  const batch = writeBatch(db);
-
-  if (isUpdate) {
-    batch.update(auctionRef, {
-      title: normalized.title,
-      make: normalized.make,
-      model: normalized.model,
-      year: normalized.year,
-      mileageKm: normalized.mileageKm,
-      category: normalized.category,
-      fuel: normalized.fuel,
-      transmission: normalized.transmission,
-      powerHp: normalized.powerHp,
-      exteriorColor: normalized.exteriorColor,
-      location: normalized.location,
-      province: normalized.province,
-      description: normalized.description,
-      highlights: normalized.highlights,
-      coverImage: normalized.galleryImages[0],
-      galleryImages: normalized.galleryImages,
-      youtubeVideoId: normalized.youtubeVideoId,
-      itvStatus: normalized.itvStatus,
-      mechanicalStatus: normalized.mechanicalStatus,
-      engineStartStatus: normalized.engineStartStatus,
-      drivableStatus: normalized.drivableStatus,
-      pickupCondition: normalized.pickupCondition,
-      conditionNotes: normalized.conditionNotes,
-      startingPrice: normalized.startingPrice,
-      minIncrement: normalized.minIncrement,
-      hasReserve: normalized.hasReserve,
-      startsAt: normalized.startsAt,
-      endsAt: normalized.endsAt,
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(privateRef, {
-      reservePrice: normalized.reservePrice,
-      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
-      registrationPlate: input.registrationPlate
-        .trim()
-        .toUpperCase()
-        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
-      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    batch.set(auctionRef, {
-      id: auctionId,
-      slug,
-      title: normalized.title,
-      make: normalized.make,
-      model: normalized.model,
-      year: normalized.year,
-      mileageKm: normalized.mileageKm,
-      category: normalized.category,
-      fuel: normalized.fuel,
-      transmission: normalized.transmission,
-      powerHp: normalized.powerHp,
-      exteriorColor: normalized.exteriorColor,
-      location: normalized.location,
-      province: normalized.province,
-      description: normalized.description,
-      highlights: normalized.highlights,
-      coverImage: normalized.galleryImages[0],
-      galleryImages: normalized.galleryImages,
-      youtubeVideoId: normalized.youtubeVideoId,
-      itvStatus: normalized.itvStatus,
-      mechanicalStatus: normalized.mechanicalStatus,
-      engineStartStatus: normalized.engineStartStatus,
-      drivableStatus: normalized.drivableStatus,
-      pickupCondition: normalized.pickupCondition,
-      conditionNotes: normalized.conditionNotes,
-      sellerDeclarationAccepted: false,
-      sellerDeclarationUserId: '',
-      version: normalized.version,
-      previousVersionId: normalized.previousVersionId,
-      sellerId: user.uid,
-      sellerName: formatPublicBidderName(userAccount.displayName),
-      startingPrice: normalized.startingPrice,
-      minIncrement: normalized.minIncrement,
-      currentBid: 0,
-      bidCount: 0,
-      highestBidderId: '',
-      highestBidderName: '',
-      lastBidId: '',
-      hasReserve: normalized.hasReserve,
-      reserveMet: false,
-      status: 'draft',
-      featured: false,
-      promoted: false,
-      startsAt: normalized.startsAt,
-      endsAt: normalized.endsAt,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(privateRef, {
-      auctionId,
-      sellerId: user.uid,
-      reservePrice: normalized.reservePrice,
-      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
-      registrationPlate: input.registrationPlate
-        .trim()
-        .toUpperCase()
-        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
-      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
-      sellerEmail: userAccount.email,
-      moderationNotes: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  try {
-    await batch.commit();
-    return { auctionId, slug };
-  } catch (error) {
-    handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, `auctions/${auctionId}`);
-  }
+  return callSelectiveBackendWithIdempotency<{ auctionId: string; slug: string }>({
+    method: isUpdate ? 'PUT' : 'POST',
+    path: isUpdate ? `/api/auctions/${encodeURIComponent(auctionId)}/draft` : '/api/auctions/drafts',
+    body: payload,
+    user,
+    operationFingerprint: fingerprint,
+    recovery: isUpdate
+      ? undefined
+      : {
+          auctionId,
+          op: 'draft',
+          mapRecovered: (rec) =>
+            rec.slug ? { auctionId: rec.auctionId, slug: rec.slug } : null,
+        },
+  });
 }
 
 export async function getAuctionForEditing(
@@ -1093,8 +1165,8 @@ export async function submitVehicleAuction(
   input: SubmitVehicleInput,
   user: User,
   userAccount: UserAccount,
-  isAdmin: boolean,
-  settings?: PlatformSettings
+  _isAdmin: boolean,
+  _settings?: PlatformSettings
 ): Promise<{ auctionId: string; slug: string; status: 'pending_review' | 'active' }> {
   if (userAccount.status !== 'active') {
     throw new Error('Tu cuenta está suspendida y no puede publicar vehículos.');
@@ -1105,226 +1177,37 @@ export async function submitVehicleAuction(
     );
   }
 
-  const normalized = normalizeVehicleFields(input);
-  if (normalized.galleryImages.length === 0) {
-    throw new Error('Debes incluir al menos una fotografía del vehículo.');
-  }
-
   const auctionId =
     input.auctionId && VALIDATION_LIMITS.ID_PATTERN.test(input.auctionId)
       ? input.auctionId
       : generateSafeId('lot');
-  const auctionRef = doc(db, 'auctions', auctionId);
-  const privateRef = doc(db, 'auctions', auctionId, 'private', 'details');
+  const payload = buildBackendVehiclePayload(input, auctionId);
+  const submittingFromDraft = Boolean(input.isExistingDraft);
+  const fingerprint = `${submittingFromDraft ? 'update_submit' : 'create_submit'}:${auctionId}:${stableHashHex(
+    JSON.stringify(payload)
+  )}`;
 
-  const existingSnap = input.isExistingDraft ? await getDoc(auctionRef) : null;
-  const submittingFromDraft = Boolean(existingSnap && existingSnap.exists());
-
-  if (submittingFromDraft && (existingSnap!.data() as Auction).status !== 'draft') {
-    throw new Error('Este anuncio ya fue enviado anteriormente y permanece bloqueado.');
-  }
-
-  const slug = submittingFromDraft
-    ? (existingSnap!.data() as Auction).slug
-    : generateSlug(normalized.make, normalized.model, normalized.year, auctionId.slice(-5));
-
-  const requireApproval = settings ? settings.requireAdminApproval : true;
-  const initialStatus: 'pending_review' | 'active' =
-    (isAdmin && input.publishImmediatelyAsAdmin) || (!isAdmin && !requireApproval)
-      ? 'active'
-      : 'pending_review';
-
-  const batch = writeBatch(db);
-
-  if (submittingFromDraft) {
-    batch.update(auctionRef, {
-      title: normalized.title,
-      make: normalized.make,
-      model: normalized.model,
-      year: normalized.year,
-      mileageKm: normalized.mileageKm,
-      category: normalized.category,
-      fuel: normalized.fuel,
-      transmission: normalized.transmission,
-      powerHp: normalized.powerHp,
-      exteriorColor: normalized.exteriorColor,
-      location: normalized.location,
-      province: normalized.province,
-      description: normalized.description,
-      highlights: normalized.highlights,
-      coverImage: normalized.galleryImages[0],
-      galleryImages: normalized.galleryImages,
-      youtubeVideoId: normalized.youtubeVideoId,
-      itvStatus: normalized.itvStatus,
-      mechanicalStatus: normalized.mechanicalStatus,
-      engineStartStatus: normalized.engineStartStatus,
-      drivableStatus: normalized.drivableStatus,
-      pickupCondition: normalized.pickupCondition,
-      conditionNotes: normalized.conditionNotes,
-      sellerDeclarationAccepted: true,
-      sellerDeclarationUserId: user.uid,
-      sellerDeclarationAt: serverTimestamp(),
-      startingPrice: normalized.startingPrice,
-      minIncrement: normalized.minIncrement,
-      hasReserve: normalized.hasReserve,
-      status: initialStatus,
-      startsAt: normalized.startsAt,
-      endsAt: normalized.endsAt,
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(privateRef, {
-      reservePrice: normalized.reservePrice,
-      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
-      registrationPlate: input.registrationPlate
-        .trim()
-        .toUpperCase()
-        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
-      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    batch.set(auctionRef, {
-      id: auctionId,
-      slug,
-      title: normalized.title,
-      make: normalized.make,
-      model: normalized.model,
-      year: normalized.year,
-      mileageKm: normalized.mileageKm,
-      category: normalized.category,
-      fuel: normalized.fuel,
-      transmission: normalized.transmission,
-      powerHp: normalized.powerHp,
-      exteriorColor: normalized.exteriorColor,
-      location: normalized.location,
-      province: normalized.province,
-      description: normalized.description,
-      highlights: normalized.highlights,
-      coverImage: normalized.galleryImages[0],
-      galleryImages: normalized.galleryImages,
-      youtubeVideoId: normalized.youtubeVideoId,
-      itvStatus: normalized.itvStatus,
-      mechanicalStatus: normalized.mechanicalStatus,
-      engineStartStatus: normalized.engineStartStatus,
-      drivableStatus: normalized.drivableStatus,
-      pickupCondition: normalized.pickupCondition,
-      conditionNotes: normalized.conditionNotes,
-      sellerDeclarationAccepted: true,
-      sellerDeclarationUserId: user.uid,
-      sellerDeclarationAt: serverTimestamp(),
-      version: normalized.version,
-      previousVersionId: normalized.previousVersionId,
-      sellerId: user.uid,
-      sellerName: formatPublicBidderName(userAccount.displayName),
-      startingPrice: normalized.startingPrice,
-      minIncrement: normalized.minIncrement,
-      currentBid: 0,
-      bidCount: 0,
-      highestBidderId: '',
-      highestBidderName: '',
-      lastBidId: '',
-      hasReserve: normalized.hasReserve,
-      reserveMet: false,
-      status: initialStatus,
-      featured: false,
-      promoted: false,
-      startsAt: normalized.startsAt,
-      endsAt: normalized.endsAt,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(privateRef, {
+  return callSelectiveBackendWithIdempotency<{
+    auctionId: string;
+    slug: string;
+    status: 'pending_review' | 'active';
+  }>({
+    method: 'POST',
+    path: submittingFromDraft
+      ? `/api/auctions/${encodeURIComponent(auctionId)}/submit`
+      : '/api/auctions/submit',
+    body: payload,
+    user,
+    operationFingerprint: fingerprint,
+    recovery: {
       auctionId,
-      sellerId: user.uid,
-      reservePrice: normalized.reservePrice,
-      vin: input.vin.trim().toUpperCase().slice(0, VALIDATION_LIMITS.VIN_MAX),
-      registrationPlate: input.registrationPlate
-        .trim()
-        .toUpperCase()
-        .slice(0, VALIDATION_LIMITS.PLATE_MAX),
-      sellerPhone: input.sellerPhone.trim().slice(0, VALIDATION_LIMITS.PHONE_MAX),
-      sellerEmail: userAccount.email,
-      moderationNotes: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  // Si se publica directamente en estado 'active', generamos atómicamente la instantánea inmutable
-  if (initialStatus === 'active') {
-    const versionVal = submittingFromDraft
-      ? (existingSnap!.data() as Auction).version || 1
-      : normalized.version;
-    const prevVersionVal = submittingFromDraft
-      ? (existingSnap!.data() as Auction).previousVersionId || ''
-      : normalized.previousVersionId;
-
-    batch.set(
-      doc(db, 'auctions', auctionId, 'snapshots', 'approved'),
-      buildSnapshotPayloadFromAuction(
-        {
-          id: auctionId,
-          version: versionVal,
-          previousVersionId: prevVersionVal,
-          title: normalized.title,
-          make: normalized.make,
-          model: normalized.model,
-          year: normalized.year,
-          mileageKm: normalized.mileageKm,
-          category: normalized.category,
-          fuel: normalized.fuel,
-          transmission: normalized.transmission,
-          powerHp: normalized.powerHp,
-          exteriorColor: normalized.exteriorColor,
-          location: normalized.location,
-          province: normalized.province,
-          description: normalized.description,
-          highlights: normalized.highlights,
-          coverImage: normalized.galleryImages[0],
-          galleryImages: normalized.galleryImages,
-          youtubeVideoId: normalized.youtubeVideoId,
-          itvStatus: normalized.itvStatus,
-          mechanicalStatus: normalized.mechanicalStatus,
-          engineStartStatus: normalized.engineStartStatus,
-          drivableStatus: normalized.drivableStatus,
-          pickupCondition: normalized.pickupCondition,
-          conditionNotes: normalized.conditionNotes,
-          startingPrice: normalized.startingPrice,
-          minIncrement: normalized.minIncrement,
-          hasReserve: normalized.hasReserve,
-          sellerId: user.uid,
-          sellerDeclarationAccepted: true,
-          sellerDeclarationUserId: user.uid,
-        },
-        user.uid,
-        userAccount.displayName
-      )
-    );
-  }
-
-  // ID determinista vinculado 1-a-1 al envío a revisión en firestore.rules
-  const logId = `log_sub_${auctionId}`;
-  batch.set(doc(db, 'auditLogs', logId), {
-    id: logId,
-    actorId: user.uid,
-    actorName: userAccount.displayName,
-    actorRole: isAdmin ? 'admin' : 'user',
-    action: 'auction_submitted',
-    targetType: 'auction',
-    targetId: auctionId,
-    summary: `Vehículo enviado (v${normalized.version}): "${normalized.title}" (${
-      initialStatus === 'active' ? 'publicación directa' : 'en revisión y congelado'
-    }).`.slice(0, 400),
-    createdAt: serverTimestamp(),
+      op: 'submit',
+      mapRecovered: (rec) =>
+        rec.slug && (rec.status === 'pending_review' || rec.status === 'active')
+          ? { auctionId: rec.auctionId, slug: rec.slug, status: rec.status }
+          : null,
+    },
   });
-
-  try {
-    await batch.commit();
-    return { auctionId, slug, status: initialStatus };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `auctions/${auctionId}`);
-  }
 }
 
 // ==================== SEGUIMIENTO Y MI CUENTA ====================
@@ -1464,95 +1347,38 @@ export async function moderateAuction(params: {
   adminUser: User;
   adminName: string;
 }): Promise<void> {
-  const { auction, action, reason = '', durationDays = 7, adminUser, adminName } = params;
-  const batch = writeBatch(db);
-  const auctionRef = doc(db, 'auctions', auction.id);
+  const { auction, action, reason = '', durationDays = 7, adminUser } = params;
 
-  if (action === 'approve') {
-    const now = new Date();
-    const ends = new Date(now.getTime() + Math.min(30, Math.max(1, durationDays)) * 24 * 3600 * 1000);
-    batch.update(auctionRef, {
-      status: 'active',
-      startsAt: Timestamp.fromDate(now),
-      endsAt: Timestamp.fromDate(ends),
-      updatedAt: serverTimestamp(),
-    });
-    // Instantánea pública e inmutable de toda la ficha revisada y aprobada
-    batch.set(
-      doc(db, 'auctions', auction.id, 'snapshots', 'approved'),
-      buildSnapshotPayloadFromAuction(auction, adminUser.uid, adminName)
+  const trimmedReason = reason.trim();
+  if ((action === 'reject' || action === 'cancel') && trimmedReason.length < VALIDATION_LIMITS.CANCEL_REASON_MIN) {
+    throw new Error(
+      action === 'reject'
+        ? 'Debes indicar un motivo de al menos 5 caracteres para rechazar la publicación.'
+        : 'Debes indicar un motivo justificado (mín. 5 caracteres) para cancelar la subasta.'
     );
-  } else if (action === 'reject') {
-    const cleanReason =
-      reason.trim().slice(0, VALIDATION_LIMITS.CANCEL_REASON_MAX) ||
-      'No cumple los requisitos de publicación.';
-    if (cleanReason.length < VALIDATION_LIMITS.CANCEL_REASON_MIN) {
-      throw new Error('Debes indicar un motivo de al menos 5 caracteres para rechazar la publicación.');
-    }
-    batch.update(auctionRef, {
-      status: 'rejected',
-      cancelReason: cleanReason,
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    const cleanReason = reason.trim().slice(0, VALIDATION_LIMITS.CANCEL_REASON_MAX);
-    if (cleanReason.length < VALIDATION_LIMITS.CANCEL_REASON_MIN) {
-      throw new Error('Debes indicar un motivo justificado (mín. 5 caracteres) para cancelar la subasta.');
-    }
-    batch.update(auctionRef, {
-      status: 'cancelled',
-      cancelReason: cleanReason,
-      updatedAt: serverTimestamp(),
-    });
   }
 
-  if (auction.sellerId && !isDemoAuction(auction)) {
-    const ntfId = generateSafeId('ntf');
-    const typeMap = {
-      approve: 'auction_approved',
-      reject: 'auction_rejected',
-      cancel: 'auction_cancelled',
-    } as const;
-    const titleMap = {
-      approve: 'Tu vehículo ya está en subasta',
-      reject: 'Publicación rechazada en revisión',
-      cancel: 'Subasta cancelada por administración',
-    };
-    const msgMap = {
-      approve: `"${auction.title}" ha sido aprobado y ya admite pujas en directo.`,
-      reject: `"${auction.title}" ha sido rechazado. Motivo: ${reason || 'Revisa la ficha del vehículo.'}`,
-      cancel: `"${auction.title}" ha sido cancelada. Motivo: ${reason}`,
-    };
-    batch.set(doc(db, 'users', auction.sellerId, 'notifications', ntfId), {
-      id: ntfId,
-      userId: auction.sellerId,
-      type: typeMap[action],
-      title: titleMap[action],
-      message: msgMap[action].slice(0, 500),
+  const body = {
+    action,
+    reason: trimmedReason,
+    durationDays: Math.round(durationDays),
+  };
+
+  const fingerprint = `moderate_${action}:${auction.id}:${stableHashHex(JSON.stringify(body))}`;
+
+  await callSelectiveBackendWithIdempotency<{ ok: true; auctionId: string; status: string }>({
+    method: 'POST',
+    path: `/api/auctions/${encodeURIComponent(auction.id)}/moderate`,
+    body,
+    user: adminUser,
+    operationFingerprint: fingerprint,
+    recovery: {
       auctionId: auction.id,
-      read: false,
-      createdAt: serverTimestamp(),
-    });
-  }
-
-  const logId = `log_${action}_${auction.id}`;
-  batch.set(doc(db, 'auditLogs', logId), {
-    id: logId,
-    actorId: adminUser.uid,
-    actorName: adminName,
-    actorRole: 'admin',
-    action: `auction_${action}`,
-    targetType: 'auction',
-    targetId: auction.id,
-    summary: `Moderación (${action}) sobre "${auction.title}"${reason ? ` — ${reason}` : ''}.`.slice(0, 400),
-    createdAt: serverTimestamp(),
+      op: action,
+      mapRecovered: (rec) =>
+        rec.status ? { ok: true, auctionId: rec.auctionId, status: rec.status } : null,
+    },
   });
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `auctions/${auction.id}`);
-  }
 }
 
 export async function updateAuctionAdminFlags(params: {

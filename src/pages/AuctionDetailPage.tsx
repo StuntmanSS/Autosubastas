@@ -28,6 +28,7 @@ import {
   formatRelativeTimeEs,
   getCountdown,
   getEffectiveStatusLabel,
+  hasReachedAntiSnipingCap,
   toDate,
 } from '../lib/format';
 import {
@@ -239,6 +240,21 @@ export const AuctionDetailPage: React.FC = () => {
       return;
     }
 
+    if (auction.sellerId === firebaseUser.uid) {
+      setBidError('No puedes pujar en un vehículo publicado por ti mismo.');
+      return;
+    }
+
+    if (auction.highestBidderId && auction.highestBidderId === firebaseUser.uid) {
+      setBidError('Ya tienes la puja más alta en esta subasta.');
+      return;
+    }
+
+    if (Date.now() < toDate(auction.startsAt).getTime()) {
+      setBidError('Esta subasta todavía no ha comenzado.');
+      return;
+    }
+
     const numericAmount = Number(bidAmountInput.replace(/[^\d]/g, ''));
     if (!Number.isFinite(numericAmount) || numericAmount < minNextBid) {
       setBidError(`Introduce un importe mínimo de ${formatCurrencyEur(minNextBid)}.`);
@@ -354,7 +370,13 @@ export const AuctionDetailPage: React.FC = () => {
   const startsAtMs = toDate(auction.startsAt).getTime();
   const isUpcoming = auction.status === 'active' && startsAtMs > nowMs;
   const startsCountdown = isUpcoming ? getCountdown(auction.startsAt, nowMs) : null;
-  const canBid = auction.status === 'active' && !isUpcoming && !countdown?.expired && !isSeller;
+  const antiSnipingCapReached = hasReachedAntiSnipingCap(auction);
+  const canBid =
+    auction.status === 'active' &&
+    !isUpcoming &&
+    !countdown?.expired &&
+    !isSeller &&
+    !isHighestBidder;
   const isLive = auction.status === 'active' && !isUpcoming && !countdown?.expired;
 
   return (
@@ -793,12 +815,6 @@ export const AuctionDetailPage: React.FC = () => {
                 </div>
               ) : canBid ? (
                 <form onSubmit={handleRequestBidConfirmation} className="space-y-4">
-                  {isHighestBidder && (
-                    <p className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-2.5 text-xs font-semibold text-[#166534]">
-                      Actualmente lideras esta subasta con la puja más alta.
-                    </p>
-                  )}
-
                   <div>
                     <label
                       htmlFor="bid-amount"
@@ -900,8 +916,10 @@ export const AuctionDetailPage: React.FC = () => {
                       aria-hidden="true"
                     />
                     <span>
-                      Anti-sniping activo ({settings.antiSnipingWindowSeconds}s / +
-                      {settings.antiSnipingExtensionSeconds}s). Comisión comprador:{' '}
+                      {antiSnipingCapReached
+                        ? 'Límite máximo de prórrogas anti-sniping alcanzado (+60 min); la subasta cerrará en la hora fijada.'
+                        : `Anti-sniping activo (${settings.antiSnipingWindowSeconds}s / +${settings.antiSnipingExtensionSeconds}s, máx. +60 min).`}{' '}
+                      Comisión comprador:{' '}
                       {settings.commissionsEnabled
                         ? formatCurrencyEur(settings.buyerCommissionEur)
                         : '0 € (lanzamiento gratuito)'}
@@ -909,6 +927,29 @@ export const AuctionDetailPage: React.FC = () => {
                     </span>
                   </div>
                 </form>
+              ) : isHighestBidder && isLive ? (
+                <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] p-4 space-y-2.5">
+                  <p className="text-sm font-semibold text-[#166534]">
+                    Actualmente lideras esta subasta con la puja más alta.
+                  </p>
+                  <p className="text-xs text-[#166534]/90 leading-relaxed">
+                    Para evitar autopujas innecesarias, no puedes volver a pujar mientras conserves
+                    el liderato. Te notificaremos si otro participante supera tu oferta.
+                  </p>
+                  {bidSuccess && (
+                    <p className="rounded-lg bg-white/80 border border-[#BBF7D0] px-3 py-2 text-xs font-medium text-[#166534]">
+                      {bidSuccess}
+                    </p>
+                  )}
+                  <div className="flex items-start gap-2 text-xs text-[#166534]/80 pt-1">
+                    <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      {antiSnipingCapReached
+                        ? 'Límite máximo de prórrogas anti-sniping alcanzado (+60 min).'
+                        : `Anti-sniping activo (${settings.antiSnipingWindowSeconds}s / +${settings.antiSnipingExtensionSeconds}s, máx. +60 min).`}
+                    </span>
+                  </div>
+                </div>
               ) : (
                 <div className="rounded-xl bg-[#F4F6F9] border border-[#DCE3EC] p-4 text-sm text-[#475569]">
                   {isUpcoming

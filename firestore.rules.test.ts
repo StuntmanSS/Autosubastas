@@ -11,7 +11,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   assertFails,
   assertSucceeds,
@@ -51,6 +51,15 @@ function dbOf(ctx: RulesTestContext): Firestore {
 
 function nowFloorSecMs(): number {
   return Math.floor(Date.now() / 1000) * 1000;
+}
+
+function makeValidSlug(prefix: string, rawId: string): string {
+  return `${prefix}-${rawId}`
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 140);
 }
 
 function makeUserDoc(
@@ -106,7 +115,7 @@ function makeAuctionDoc(
   const endsAt = Timestamp.fromMillis(baseMs + 3600_000);
   return {
     id: auctionId,
-    slug: `porsche-911-${auctionId}`,
+    slug: makeValidSlug('porsche-911', auctionId),
     title: 'Porsche 911 Carrera 3.2 1988',
     make: 'Porsche',
     model: '911 Carrera',
@@ -320,15 +329,14 @@ async function seedBaseFixtures(): Promise<void> {
       makePrivateDetailsDoc('lot_active', 'seller1', 25000)
     );
 
-    // Borrador editable del vendedor
-    await setDoc(
-      doc(db, 'auctions', 'lot_draft'),
-      makeAuctionDoc('lot_draft', 'seller1', {
-        status: 'draft',
-        sellerDeclarationAccepted: false,
-        sellerDeclarationUserId: '',
-      })
-    );
+    // Borrador editable del vendedor (sin sellerDeclarationAt, tal como exige la regla de draft)
+    const lotDraftDoc = makeAuctionDoc('lot_draft', 'seller1', {
+      status: 'draft',
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+    });
+    delete lotDraftDoc.sellerDeclarationAt;
+    await setDoc(doc(db, 'auctions', 'lot_draft'), lotDraftDoc);
     await setDoc(
       doc(db, 'auctions', 'lot_draft', 'private', 'details'),
       makePrivateDetailsDoc('lot_draft', 'seller1', 26000)
@@ -516,11 +524,13 @@ describe('1. Dirty Dozen — Ataques Críticos (deben ser DENEGADOS)', () => {
   it('DD-04: bloquea correo propietario si email_verified es false', async () => {
     const fakeOwnerDb = dbOf(authCtx('fakeOwner', OWNER_EMAIL, false));
     await assertFails(getDoc(doc(fakeOwnerDb, 'users', 'seller1')));
+    const dd04EndsMs = nowFloorSecMs() + 86400_000;
     await assertFails(
       updateDoc(doc(fakeOwnerDb, 'auctions', 'lot_pending'), {
         status: 'active',
         startsAt: serverTimestamp(),
-        endsAt: Timestamp.fromMillis(nowFloorSecMs() + 86400_000),
+        endsAt: Timestamp.fromMillis(dd04EndsMs),
+        maxEndsAt: Timestamp.fromMillis(dd04EndsMs + 3600_000),
         updatedAt: serverTimestamp(),
       })
     );
@@ -730,11 +740,13 @@ describe('2. Jerarquía de Administradores y Configuración Global (Segunda Audi
     await assertFails(getDoc(doc(suspAdminDb, 'auctions', 'lot_active', 'private', 'details')));
 
     // No puede aprobar una subasta ni siquiera incluyendo el registro de auditoría
+    const suspApproveEndsMs = nowFloorSecMs() + 7 * 86400_000;
     const approveBatch = writeBatch(suspAdminDb);
     approveBatch.update(doc(suspAdminDb, 'auctions', 'lot_pending'), {
       status: 'active',
       startsAt: serverTimestamp(),
-      endsAt: Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000),
+      endsAt: Timestamp.fromMillis(suspApproveEndsMs),
+      maxEndsAt: Timestamp.fromMillis(suspApproveEndsMs + 3600_000),
       updatedAt: serverTimestamp(),
     });
     approveBatch.set(doc(suspAdminDb, 'auditLogs', 'log_approve_lot_pending'), {
@@ -813,17 +825,19 @@ describe('2. Jerarquía de Administradores y Configuración Global (Segunda Audi
     await assertFails(getDoc(doc(delegatedDb, 'auctions', 'lot_active', 'private', 'details')));
   });
 
-  it('S2-04: administrador delegado activo puede moderar subastas y cuentas estándar, pero no suspender a otro admin ni gestionar /admins', async () => {
+  it('S2-04: administrador delegado activo no puede moderar subastas directamente desde cliente (vía backend), pero puede suspender cuentas estándar sin tocar admins ni /admins', async () => {
     const delegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
 
-    // 1. Aprobación de subasta pendiente con instantánea inmutable + auditoría -> PERMITIDO
+    // 1. Aprobación directa de subasta pendiente desde cliente -> DENEGADA (Alternativa B: cerrada a backend)
     const pendingSnap = await getDoc(doc(delegatedDb, 'auctions', 'lot_pending'));
     const pendingData = pendingSnap.data() as Record<string, unknown>;
+    const delApproveEndsMs = nowFloorSecMs() + 7 * 86400_000;
     const approveBatch = writeBatch(delegatedDb);
     approveBatch.update(doc(delegatedDb, 'auctions', 'lot_pending'), {
       status: 'active',
       startsAt: serverTimestamp(),
-      endsAt: Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000),
+      endsAt: Timestamp.fromMillis(delApproveEndsMs),
+      maxEndsAt: Timestamp.fromMillis(delApproveEndsMs + 3600_000),
       updatedAt: serverTimestamp(),
     });
     approveBatch.set(
@@ -838,10 +852,10 @@ describe('2. Jerarquía de Administradores y Configuración Global (Segunda Audi
       action: 'auction_approve',
       targetType: 'auction',
       targetId: 'lot_pending',
-      summary: 'Aprobado por administrador delegado',
+      summary: 'Intento directo de aprobación desde cliente',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(approveBatch.commit());
+    await assertFails(approveBatch.commit());
 
     // 2. Suspensión de usuario estándar con auditoría -> PERMITIDO
     const suspUserBatch = writeBatch(delegatedDb);
@@ -1023,7 +1037,7 @@ describe('3. Registros de Auditoría Obligatorios y Bidireccionales (Segunda Aud
     await assertSucceeds(validReg.commit());
   });
 
-  it('S2-07: publicación de subasta exige /auditLogs/log_sub_{auctionId} atómico', async () => {
+  it('S2-07: publicación directa de subasta y /auditLogs/log_sub_* están cerradas desde cliente (Alternativa B)', async () => {
     const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
     const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000);
 
@@ -1052,7 +1066,7 @@ describe('3. Registros de Auditoría Obligatorios y Bidireccionales (Segunda Aud
     );
     await assertFails(noLogBatch.commit());
 
-    // Con auditoría vinculada -> PERMITIDO
+    // Incluso con auditoría vinculada -> DENEGADO desde cliente (operación trasladada a backend)
     const okBatch = writeBatch(sellerDb);
     okBatch.set(
       doc(sellerDb, 'auctions', 'lot_with_log'),
@@ -1083,10 +1097,10 @@ describe('3. Registros de Auditoría Obligatorios y Bidireccionales (Segunda Aud
       action: 'auction_submitted',
       targetType: 'auction',
       targetId: 'lot_with_log',
-      summary: 'Publicación enviada a revisión',
+      summary: 'Intento directo de publicación desde cliente',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(okBatch.commit());
+    await assertFails(okBatch.commit());
   });
 
   it('S2-08: puja sin registro de auditoría es DENEGADA; con log_bid_{bidId} es PERMITIDA', async () => {
@@ -1150,11 +1164,13 @@ describe('3. Registros de Auditoría Obligatorios y Bidireccionales (Segunda Aud
     const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
 
     // 1. Aprobación SIN registro de auditoría -> DENEGADO
+    const noAuditEndsMs = nowFloorSecMs() + 7 * 86400_000;
     await assertFails(
       updateDoc(doc(ownerDb, 'auctions', 'lot_pending'), {
         status: 'active',
         startsAt: serverTimestamp(),
-        endsAt: Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000),
+        endsAt: Timestamp.fromMillis(noAuditEndsMs),
+        maxEndsAt: Timestamp.fromMillis(noAuditEndsMs + 3600_000),
         updatedAt: serverTimestamp(),
       })
     );
@@ -1189,7 +1205,7 @@ describe('3. Registros de Auditoría Obligatorios y Bidireccionales (Segunda Aud
       })
     );
 
-    // 4. Cancelación CON registro vinculado -> PERMITIDO
+    // 4. Cancelación directa desde cliente (incluso con registro vinculado por propietario) -> DENEGADA (Alternativa B)
     const cancelBatch = writeBatch(ownerDb);
     cancelBatch.update(doc(ownerDb, 'auctions', 'lot_active'), {
       status: 'cancelled',
@@ -1204,10 +1220,10 @@ describe('3. Registros de Auditoría Obligatorios y Bidireccionales (Segunda Aud
       action: 'auction_cancel',
       targetType: 'auction',
       targetId: 'lot_active',
-      summary: 'Cancelación justificada',
+      summary: 'Intento directo de cancelación desde cliente',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(cancelBatch.commit());
+    await assertFails(cancelBatch.commit());
 
     // 5. Concesión de admin SIN auditoría -> DENEGADO
     await assertFails(
@@ -2007,12 +2023,14 @@ describe('6. Cierre de Subastas, Estados Terminales y Concurrencia (Segunda Audi
     );
 
     // 5. Intentar reactivar cualquier estado terminal (incluso como propietario) -> DENEGADO
+    const reactivateEndsMs = nowFloorSecMs() + 86400_000;
     for (const terminalId of ['lot_exp_sold', 'lot_exp_no_res', 'lot_rejected', 'lot_cancelled']) {
       await assertFails(
         updateDoc(doc(ownerDb, 'auctions', terminalId), {
           status: 'active',
           startsAt: serverTimestamp(),
-          endsAt: Timestamp.fromMillis(nowFloorSecMs() + 86400_000),
+          endsAt: Timestamp.fromMillis(reactivateEndsMs),
+          maxEndsAt: Timestamp.fromMillis(reactivateEndsMs + 3600_000),
           updatedAt: serverTimestamp(),
         })
       );
@@ -2021,11 +2039,11 @@ describe('6. Cierre de Subastas, Estados Terminales y Concurrencia (Segunda Audi
 });
 
 describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versiones y YouTube', () => {
-  it('IMM-01: permite editar borrador libremente y exige declaración de veracidad + auditoría al enviar a revisión', async () => {
+  it('IMM-01: bloquea edición directa de borradores (4a), reserva privada y envío a revisión (4b) desde cliente (Alternativa B)', async () => {
     const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
     const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000);
 
-    // 1. Edición en borrador (ITV, mecánica, vídeo YouTube, reserva privada) -> PERMITIDO
+    // 1. Edición directa de borrador y /private/details desde cliente -> DENEGADA (vía backend)
     const editDraft = writeBatch(sellerDb);
     editDraft.update(doc(sellerDb, 'auctions', 'lot_draft'), {
       itvStatus: 'caducada',
@@ -2038,7 +2056,7 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
       reservePrice: 28000,
       updatedAt: serverTimestamp(),
     });
-    await assertSucceeds(editDraft.commit());
+    await assertFails(editDraft.commit());
 
     // 2. Enviar borrador SIN aceptar la declaración de veracidad -> DENEGADO
     const submitNoDecl = writeBatch(sellerDb);
@@ -2062,7 +2080,7 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
     });
     await assertFails(submitNoDecl.commit());
 
-    // 3. Enviar borrador CON declaración de veracidad + auditoría -> PERMITIDO
+    // 3. Enviar borrador directamente desde cliente incluso CON declaración + auditoría -> DENEGADO (vía backend)
     const submitOk = writeBatch(sellerDb);
     submitOk.update(doc(sellerDb, 'auctions', 'lot_draft'), {
       status: 'pending_review',
@@ -2081,10 +2099,10 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
       action: 'auction_submitted',
       targetType: 'auction',
       targetId: 'lot_draft',
-      summary: 'Borrador enviado a revisión',
+      summary: 'Intento directo de envío 4b desde cliente',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(submitOk.commit());
+    await assertFails(submitOk.commit());
   });
 
   it('IMM-02: bloquea cualquier edición del anuncio o reserva una vez congelado en pending_review o aprobado en active (incluso por propietario)', async () => {
@@ -2132,67 +2150,20 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
     );
   });
 
-  it('IMM-03: aprobación exige instantánea /snapshots/approved coincidente y la instantánea es totalmente inmutable', async () => {
+  it('IMM-03: bloquea aprobación directa y creación de /snapshots/approved desde cliente; las instantáneas emitidas por backend son legibles e inmutables', async () => {
     const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const anonDb = dbOf(testEnv.unauthenticatedContext());
     const pendingSnap = await getDoc(doc(ownerDb, 'auctions', 'lot_pending'));
     const pendingData = pendingSnap.data() as Record<string, unknown>;
+    const snapEndsMs = nowFloorSecMs() + 7 * 86400_000;
 
-    // 1. Aprobación SIN instantánea -> DENEGADO
-    const noSnapBatch = writeBatch(ownerDb);
-    noSnapBatch.update(doc(ownerDb, 'auctions', 'lot_pending'), {
-      status: 'active',
-      startsAt: serverTimestamp(),
-      endsAt: Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000),
-      updatedAt: serverTimestamp(),
-    });
-    noSnapBatch.set(doc(ownerDb, 'auditLogs', 'log_approve_lot_pending'), {
-      id: 'log_approve_lot_pending',
-      actorId: 'ownerAdmin',
-      actorName: 'Propietario',
-      actorRole: 'admin',
-      action: 'auction_approve',
-      targetType: 'auction',
-      targetId: 'lot_pending',
-      summary: 'Aprobación sin instantánea',
-      createdAt: serverTimestamp(),
-    });
-    await assertFails(noSnapBatch.commit());
-
-    // 2. Aprobación con instantánea manipulada (distinto título) -> DENEGADO
-    const badSnapBatch = writeBatch(ownerDb);
-    badSnapBatch.update(doc(ownerDb, 'auctions', 'lot_pending'), {
-      status: 'active',
-      startsAt: serverTimestamp(),
-      endsAt: Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000),
-      updatedAt: serverTimestamp(),
-    });
-    badSnapBatch.set(
-      doc(ownerDb, 'auctions', 'lot_pending', 'snapshots', 'approved'),
-      makeApprovedSnapshotDoc(
-        { ...pendingData, title: 'Título manipulado en instantánea' },
-        'ownerAdmin',
-        'Propietario'
-      )
-    );
-    badSnapBatch.set(doc(ownerDb, 'auditLogs', 'log_approve_lot_pending'), {
-      id: 'log_approve_lot_pending',
-      actorId: 'ownerAdmin',
-      actorName: 'Propietario',
-      actorRole: 'admin',
-      action: 'auction_approve',
-      targetType: 'auction',
-      targetId: 'lot_pending',
-      summary: 'Aprobación con instantánea manipulada',
-      createdAt: serverTimestamp(),
-    });
-    await assertFails(badSnapBatch.commit());
-
-    // 3. Aprobación con instantánea fiel + auditoría -> PERMITIDO; después la instantánea no se puede editar ni borrar
+    // 1. Aprobación directa con instantánea fiel + auditoría desde cliente -> DENEGADA incluso para propietario (Alternativa B)
     const okSnapBatch = writeBatch(ownerDb);
     okSnapBatch.update(doc(ownerDb, 'auctions', 'lot_pending'), {
       status: 'active',
       startsAt: serverTimestamp(),
-      endsAt: Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000),
+      endsAt: Timestamp.fromMillis(snapEndsMs),
+      maxEndsAt: Timestamp.fromMillis(snapEndsMs + 3600_000),
       updatedAt: serverTimestamp(),
     });
     okSnapBatch.set(
@@ -2207,20 +2178,35 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
       action: 'auction_approve',
       targetType: 'auction',
       targetId: 'lot_pending',
-      summary: 'Aprobación completa con instantánea inmutable',
+      summary: 'Intento directo desde cliente',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(okSnapBatch.commit());
+    await assertFails(okSnapBatch.commit());
 
+    // 2. Instantánea sembrada por backend en subasta activa: legible públicamente e inmutable (update/delete DENEGADOS)
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      const activeSnap = await getDoc(doc(db, 'auctions', 'lot_active'));
+      await setDoc(doc(db, 'auctions', 'lot_active', 'snapshots', 'approved'), {
+        ...makeApprovedSnapshotDoc(
+          activeSnap.data() as Record<string, unknown>,
+          'ownerAdmin',
+          'Propietario'
+        ),
+        approvedAt: Timestamp.fromMillis(nowFloorSecMs() - 60_000),
+      });
+    });
+
+    await assertSucceeds(getDoc(doc(anonDb, 'auctions', 'lot_active', 'snapshots', 'approved')));
     await assertFails(
-      updateDoc(doc(ownerDb, 'auctions', 'lot_pending', 'snapshots', 'approved'), {
+      updateDoc(doc(ownerDb, 'auctions', 'lot_active', 'snapshots', 'approved'), {
         title: 'Intento de alteración posterior',
       })
     );
-    await assertFails(deleteDoc(doc(ownerDb, 'auctions', 'lot_pending', 'snapshots', 'approved')));
+    await assertFails(deleteDoc(doc(ownerDb, 'auctions', 'lot_active', 'snapshots', 'approved')));
   });
 
-  it('IMM-04 y IMM-05: permite nueva versión (v2) a partir de subasta rechazada y bloquea YouTube IDs maliciosos', async () => {
+  it('IMM-04 y IMM-05: bloquea creación directa desde cliente tanto de YouTube IDs maliciosos como de nuevas versiones v2 (trasladado a backend)', async () => {
     const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
     const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 7 * 86400_000);
 
@@ -2249,7 +2235,7 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
     );
     await assertFails(badYoutube.commit());
 
-    // 2. Nueva versión v2 basada en lot_rejected (con ID de YouTube válido) -> PERMITIDO
+    // 2. Nueva versión v2 basada en lot_rejected desde cliente -> DENEGADO (debe crearse vía backend)
     const resubmitBatch = writeBatch(sellerDb);
     resubmitBatch.set(
       doc(sellerDb, 'auctions', 'lot_rejected_v2'),
@@ -2283,10 +2269,10 @@ describe('7. Inmutabilidad Completa, Estado del Vehículo, Instantáneas, Versio
       action: 'auction_submitted',
       targetType: 'auction',
       targetId: 'lot_rejected_v2',
-      summary: 'Reenvío v2 tras rechazo de lot_rejected',
+      summary: 'Intento directo v2 desde cliente',
       createdAt: serverTimestamp(),
     });
-    await assertSucceeds(resubmitBatch.commit());
+    await assertFails(resubmitBatch.commit());
   });
 });
 
@@ -2296,7 +2282,7 @@ describe('8. Separación Real de Entornos y Bloqueo Absoluto de /demoAuctions en
     const endsAt = Timestamp.fromMillis(nowFloorSecMs() + 3 * 86400_000);
     return {
       id: demoId,
-      slug: `demo-porsche-911-${demoId}`,
+      slug: makeValidSlug('demo-porsche-911', demoId),
       title: '1973 Porsche 911 Carrera 2.7 RS (Demo)',
       make: 'Porsche',
       model: '911 Carrera RS',
@@ -2350,6 +2336,7 @@ describe('8. Separación Real de Entornos y Bloqueo Absoluto de /demoAuctions en
           sellerDeclarationAt: serverTimestamp(),
           startsAt: serverTimestamp(),
           endsAt,
+          maxEndsAt: Timestamp.fromMillis(endsAt.toMillis() + 3600_000),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         })
@@ -2677,5 +2664,2414 @@ describe('8. Separación Real de Entornos y Bloqueo Absoluto de /demoAuctions en
     await assertSucceeds(deleteDoc(doc(devOwnerDb, 'demoAuctions', 'demo_dev_1')));
   });
 });
+
+describe('9. Bloque 1 — Temporalidad, autopujas, maxEndsAt, reserva y protección de pending_review', () => {
+  it('B1-01: bloquea toda creación directa, envío 4b y aprobación 1a desde cliente (incluso con requireAdminApproval=false o como propietario)', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const baseMs = nowFloorSecMs();
+    const ends7d = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+
+    const makeValidDraftDoc = (auctionId: string): Record<string, unknown> => {
+      const draftDoc = makeAuctionDoc(auctionId, 'seller1', {
+        status: 'draft',
+        hasReserve: false,
+        sellerDeclarationAccepted: false,
+        sellerDeclarationUserId: '',
+        startsAt: serverTimestamp(),
+        endsAt: ends7d,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      delete draftDoc.sellerDeclarationAt;
+      return draftDoc;
+    };
+
+    // 1. Creación de borrador directa desde cliente -> DENEGADA
+    const validDraftBatch = writeBatch(sellerDb);
+    validDraftBatch.set(
+      doc(sellerDb, 'auctions', 'lot_b1_draft_ok'),
+      makeValidDraftDoc('lot_b1_draft_ok')
+    );
+    validDraftBatch.set(
+      doc(sellerDb, 'auctions', 'lot_b1_draft_ok', 'private', 'details'),
+      makePrivateDetailsDoc('lot_b1_draft_ok', 'seller1', 0, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(validDraftBatch.commit());
+
+    // 2. Envío 4b directo desde cliente -> DENEGADO
+    const draftToPendingOk = writeBatch(sellerDb);
+    draftToPendingOk.update(doc(sellerDb, 'auctions', 'lot_draft'), {
+      status: 'pending_review',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt: ends7d,
+      updatedAt: serverTimestamp(),
+    });
+    draftToPendingOk.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_draft'), {
+      id: 'log_sub_lot_draft',
+      actorId: 'seller1',
+      actorName: 'Vendedor',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_draft',
+      summary: 'Intento directo 4b desde cliente',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(draftToPendingOk.commit());
+
+    // 3. Aprobación 1a directa desde cliente incluso como propietario -> DENEGADA
+    const pendingSnap = await getDoc(doc(ownerDb, 'auctions', 'lot_pending'));
+    const pendingData = pendingSnap.data() as Record<string, unknown>;
+    const safe30dMs = baseMs + 30 * 86400_000 - 120_000;
+    const approveBatch = writeBatch(ownerDb);
+    approveBatch.update(doc(ownerDb, 'auctions', 'lot_pending'), {
+      status: 'active',
+      startsAt: serverTimestamp(),
+      endsAt: Timestamp.fromMillis(safe30dMs),
+      maxEndsAt: Timestamp.fromMillis(safe30dMs + 3600_000),
+      updatedAt: serverTimestamp(),
+    });
+    approveBatch.set(
+      doc(ownerDb, 'auctions', 'lot_pending', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(pendingData, 'ownerAdmin', 'Propietario')
+    );
+    approveBatch.set(doc(ownerDb, 'auditLogs', 'log_approve_lot_pending'), {
+      id: 'log_approve_lot_pending',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_approve',
+      targetType: 'auction',
+      targetId: 'lot_pending',
+      summary: 'Intento directo 1a desde cliente',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(approveBatch.commit());
+
+    // 4. Incluso con requireAdminApproval == false, create active y 4b -> active están cerrados desde cliente
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await updateDoc(doc(dbOf(ctx), 'platformSettings', 'config'), {
+        requireAdminApproval: false,
+      });
+    });
+
+    const directOkDoc = makeAuctionDoc('lot_b1_direct_ok', 'seller1', {
+      status: 'active',
+      hasReserve: false,
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt: ends7d,
+      maxEndsAt: Timestamp.fromMillis(ends7d.toMillis() + 3600_000),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const directOk = writeBatch(sellerDb);
+    directOk.set(doc(sellerDb, 'auctions', 'lot_b1_direct_ok'), directOkDoc);
+    directOk.set(
+      doc(sellerDb, 'auctions', 'lot_b1_direct_ok', 'private', 'details'),
+      makePrivateDetailsDoc('lot_b1_direct_ok', 'seller1', 0, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    directOk.set(
+      doc(sellerDb, 'auctions', 'lot_b1_direct_ok', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(directOkDoc, 'seller1', 'Vendedor Verificado')
+    );
+    directOk.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_b1_direct_ok'), {
+      id: 'log_sub_lot_b1_direct_ok',
+      actorId: 'seller1',
+      actorName: 'Vendedor',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_b1_direct_ok',
+      summary: 'Intento directo active desde cliente',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(directOk.commit());
+  });
+
+  it('B1-02: protege inmutabilidad de startsAt y maxEndsAt en pending_review, active y estados terminales', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+
+    // 1. En pending_review: rechazo (Acción 1b) intentando alterar startsAt o introducir maxEndsAt -> DENEGADO
+    const rejectTamperStarts = writeBatch(ownerDb);
+    rejectTamperStarts.update(doc(ownerDb, 'auctions', 'lot_pending'), {
+      status: 'rejected',
+      cancelReason: 'Motivo de rechazo válido',
+      startsAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    rejectTamperStarts.set(doc(ownerDb, 'auditLogs', 'log_reject_lot_pending'), {
+      id: 'log_reject_lot_pending',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_reject',
+      targetType: 'auction',
+      targetId: 'lot_pending',
+      summary: 'Rechazo manipulando startsAt',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(rejectTamperStarts.commit());
+
+    const rejectInjectCap = writeBatch(ownerDb);
+    rejectInjectCap.update(doc(ownerDb, 'auctions', 'lot_pending'), {
+      status: 'rejected',
+      cancelReason: 'Motivo de rechazo válido',
+      maxEndsAt: Timestamp.fromMillis(baseMs + 7 * 86400_000),
+      updatedAt: serverTimestamp(),
+    });
+    rejectInjectCap.set(doc(ownerDb, 'auditLogs', 'log_reject_lot_pending'), {
+      id: 'log_reject_lot_pending',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_reject',
+      targetType: 'auction',
+      targetId: 'lot_pending',
+      summary: 'Rechazo inyectando maxEndsAt',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(rejectInjectCap.commit());
+
+    // Vendedor intentando tocar startsAt o maxEndsAt en pending_review -> DENEGADO
+    await assertFails(
+      updateDoc(doc(sellerDb, 'auctions', 'lot_pending'), {
+        startsAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(sellerDb, 'auctions', 'lot_pending'), {
+        maxEndsAt: Timestamp.fromMillis(baseMs + 7 * 86400_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 2. En active (con maxEndsAt): nadie (ni admin ni pujador) puede alterar startsAt ni maxEndsAt
+    const activeEnds = Timestamp.fromMillis(baseMs + 3600_000);
+    const activeCap = Timestamp.fromMillis(baseMs + 7200_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_b1_active_cap'),
+        makeAuctionDoc('lot_b1_active_cap', 'seller1', {
+          endsAt: activeEnds,
+          maxEndsAt: activeCap,
+        })
+      );
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_b1_active_cap', 'private', 'details'),
+        makePrivateDetailsDoc('lot_b1_active_cap', 'seller1', 25000)
+      );
+    });
+
+    // Admin intentando modificar maxEndsAt o startsAt directamente o junto a Acción 1d (featured) -> DENEGADO
+    await assertFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_b1_active_cap'), {
+        maxEndsAt: Timestamp.fromMillis(activeCap.toMillis() + 3600_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_b1_active_cap'), {
+        startsAt: Timestamp.fromMillis(baseMs - 7200_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_b1_active_cap'), {
+        featured: true,
+        startsAt: Timestamp.fromMillis(baseMs - 7200_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Pujador intentando modificar maxEndsAt dentro de una puja -> DENEGADO
+    const bidTamperCap = writeBatch(bidderDb);
+    bidTamperCap.set(doc(bidderDb, 'auctions', 'lot_b1_active_cap', 'bids', 'bid_tamper_cap'), {
+      id: 'bid_tamper_cap',
+      auctionId: 'lot_b1_active_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    bidTamperCap.update(doc(bidderDb, 'auctions', 'lot_b1_active_cap'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_tamper_cap',
+      reserveMet: false,
+      endsAt: activeEnds,
+      maxEndsAt: Timestamp.fromMillis(activeCap.toMillis() + 3600_000),
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(bidTamperCap, bidderDb, {
+      bidId: 'bid_tamper_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_b1_active_cap',
+      amount: 21000,
+    });
+    await assertFails(bidTamperCap.commit());
+
+    // Pujador intentando modificar startsAt dentro de una puja por lo demás válida -> DENEGADO
+    const bidTamperStarts = writeBatch(bidderDb);
+    bidTamperStarts.set(
+      doc(bidderDb, 'auctions', 'lot_b1_active_cap', 'bids', 'bid_tamper_starts'),
+      {
+        id: 'bid_tamper_starts',
+        auctionId: 'lot_b1_active_cap',
+        bidderId: 'bidder1',
+        bidderName: 'Pujador 1',
+        amount: 21000,
+        createdAt: serverTimestamp(),
+      }
+    );
+    bidTamperStarts.update(doc(bidderDb, 'auctions', 'lot_b1_active_cap'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_tamper_starts',
+      reserveMet: false,
+      startsAt: Timestamp.fromMillis(baseMs - 7200_000),
+      endsAt: activeEnds,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(bidTamperStarts, bidderDb, {
+      bidId: 'bid_tamper_starts',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_b1_active_cap',
+      amount: 21000,
+    });
+    await assertFails(bidTamperStarts.commit());
+
+    // 3. Estados terminales reales (ended_sold, ended_no_sale, rejected, cancelled):
+    // ni siquiera Acción 1d (featured/promoted = false) puede alterar startsAt ni introducir/alterar maxEndsAt
+    const terminalIds = ['lot_sold', 'lot_no_sale', 'lot_rejected', 'lot_cancelled'] as const;
+    for (const terminalId of terminalIds) {
+      await assertFails(
+        updateDoc(doc(ownerDb, 'auctions', terminalId), {
+          featured: false,
+          promoted: false,
+          startsAt: Timestamp.fromMillis(baseMs - 7200_000),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(ownerDb, 'auctions', terminalId), {
+          featured: false,
+          promoted: false,
+          maxEndsAt: Timestamp.fromMillis(baseMs + 3600_000),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+
+    // Subasta terminal que ya tiene maxEndsAt persistido: tampoco puede modificarlo ni alterar startsAt
+    const terminalEndedAt = Timestamp.fromMillis(baseMs - 60_000);
+    const terminalCap = Timestamp.fromMillis(baseMs + 3540_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_b1_sold_cap'),
+        makeAuctionDoc('lot_b1_sold_cap', 'seller1', {
+          status: 'ended_sold',
+          currentBid: 27000,
+          bidCount: 2,
+          highestBidderId: 'bidder2',
+          highestBidderName: 'Pujador 2',
+          lastBidId: 'bid_sold_cap_1',
+          reserveMet: true,
+          endsAt: terminalEndedAt,
+          maxEndsAt: terminalCap,
+        })
+      );
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_b1_sold_cap', 'private', 'details'),
+        makePrivateDetailsDoc('lot_b1_sold_cap', 'seller1', 25000)
+      );
+    });
+
+    await assertFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_b1_sold_cap'), {
+        featured: false,
+        promoted: false,
+        maxEndsAt: Timestamp.fromMillis(terminalCap.toMillis() + 3600_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_b1_sold_cap'), {
+        featured: false,
+        promoted: false,
+        startsAt: Timestamp.fromMillis(baseMs - 7200_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Control positivo: Acción 1d legítima en estado terminal (sin tocar startsAt ni maxEndsAt) -> PERMITIDO
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_b1_sold_cap'), {
+        featured: false,
+        promoted: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('B1-03: bloquea pujas antes de startsAt y bloquea autopujas consecutivas del mejor postor', async () => {
+    const bidder1Db = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const bidder2Db = dbOf(authCtx('bidder2', 'bidder2@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+
+    // 1. Subasta con startsAt en el futuro -> puja DENEGADA
+    const futureStart = Timestamp.fromMillis(baseMs + 600_000);
+    const futureEnd = Timestamp.fromMillis(baseMs + 3600_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_future_start'),
+        makeAuctionDoc('lot_future_start', 'seller1', {
+          startsAt: futureStart,
+          endsAt: futureEnd,
+          maxEndsAt: Timestamp.fromMillis(futureEnd.toMillis() + 3600_000),
+        })
+      );
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_future_start', 'private', 'details'),
+        makePrivateDetailsDoc('lot_future_start', 'seller1', 25000)
+      );
+    });
+
+    const earlyBid = writeBatch(bidder1Db);
+    earlyBid.set(doc(bidder1Db, 'auctions', 'lot_future_start', 'bids', 'bid_early_1'), {
+      id: 'bid_early_1',
+      auctionId: 'lot_future_start',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    earlyBid.update(doc(bidder1Db, 'auctions', 'lot_future_start'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_early_1',
+      reserveMet: false,
+      endsAt: futureEnd,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(earlyBid, bidder1Db, {
+      bidId: 'bid_early_1',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_future_start',
+      amount: 21000,
+    });
+    await assertFails(earlyBid.commit());
+
+    // 2. Autopuja consecutiva del mejor postor -> DENEGADA; contrapuja de bidder2 -> PERMITIDA
+    const lotSnap = await getDoc(doc(bidder1Db, 'auctions', 'lot_active'));
+    const endsAt = lotSnap.data()!.endsAt as Timestamp;
+
+    // Primera puja de bidder1 -> PERMITIDA
+    const b1First = writeBatch(bidder1Db);
+    b1First.set(doc(bidder1Db, 'auctions', 'lot_active', 'bids', 'bid_seq_1'), {
+      id: 'bid_seq_1',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 20500,
+      createdAt: serverTimestamp(),
+    });
+    b1First.update(doc(bidder1Db, 'auctions', 'lot_active'), {
+      currentBid: 20500,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_seq_1',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(b1First, bidder1Db, {
+      bidId: 'bid_seq_1',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 20500,
+    });
+    await assertSucceeds(b1First.commit());
+
+    // Segunda puja consecutiva del mismo bidder1 -> DENEGADA
+    const b1SelfOutbid = writeBatch(bidder1Db);
+    b1SelfOutbid.set(doc(bidder1Db, 'auctions', 'lot_active', 'bids', 'bid_seq_self'), {
+      id: 'bid_seq_self',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21500,
+      createdAt: serverTimestamp(),
+    });
+    b1SelfOutbid.update(doc(bidder1Db, 'auctions', 'lot_active'), {
+      currentBid: 21500,
+      bidCount: 2,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_seq_self',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(b1SelfOutbid, bidder1Db, {
+      bidId: 'bid_seq_self',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21500,
+    });
+    await assertFails(b1SelfOutbid.commit());
+
+    // Contrapuja legítima de bidder2 -> PERMITIDA
+    const b2Counter = writeBatch(bidder2Db);
+    b2Counter.set(doc(bidder2Db, 'auctions', 'lot_active', 'bids', 'bid_seq_2'), {
+      id: 'bid_seq_2',
+      auctionId: 'lot_active',
+      bidderId: 'bidder2',
+      bidderName: 'Pujador 2',
+      amount: 21500,
+      createdAt: serverTimestamp(),
+    });
+    b2Counter.update(doc(bidder2Db, 'auctions', 'lot_active'), {
+      currentBid: 21500,
+      bidCount: 2,
+      highestBidderId: 'bidder2',
+      highestBidderName: 'Pujador 2',
+      lastBidId: 'bid_seq_2',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(b2Counter, bidder2Db, {
+      bidId: 'bid_seq_2',
+      bidderId: 'bidder2',
+      bidderName: 'Pujador 2',
+      auctionId: 'lot_active',
+      amount: 21500,
+    });
+    await assertSucceeds(b2Counter.commit());
+
+    // Ahora bidder1 (ya superado) puede volver a pujar -> PERMITIDA
+    const b1Return = writeBatch(bidder1Db);
+    b1Return.set(doc(bidder1Db, 'auctions', 'lot_active', 'bids', 'bid_seq_3'), {
+      id: 'bid_seq_3',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 22000,
+      createdAt: serverTimestamp(),
+    });
+    b1Return.update(doc(bidder1Db, 'auctions', 'lot_active'), {
+      currentBid: 22000,
+      bidCount: 3,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_seq_3',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(b1Return, bidder1Db, {
+      bidId: 'bid_seq_3',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 22000,
+    });
+    await assertSucceeds(b1Return.commit());
+  });
+
+  it('B1-04: acota extensiones anti-sniping mediante maxEndsAt (recorte exacto y tope alcanzado) y mantiene fallback legado', async () => {
+    const bidder1Db = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const bidder2Db = dbOf(authCtx('bidder2', 'bidder2@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+
+    // 1. Subasta dentro de ventana anti-sniping a 50s de su techo maxEndsAt
+    const nearCapEnds = Timestamp.fromMillis(baseMs + 60_000);
+    const maxCap = Timestamp.fromMillis(nearCapEnds.toMillis() + 50_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_near_cap'),
+        makeAuctionDoc('lot_near_cap', 'seller1', {
+          endsAt: nearCapEnds,
+          maxEndsAt: maxCap,
+        })
+      );
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_near_cap', 'private', 'details'),
+        makePrivateDetailsDoc('lot_near_cap', 'seller1', 25000)
+      );
+    });
+
+    // Intentar extender +120s superando maxEndsAt -> DENEGADO
+    const overCapBid = writeBatch(bidder1Db);
+    overCapBid.set(doc(bidder1Db, 'auctions', 'lot_near_cap', 'bids', 'bid_over_cap'), {
+      id: 'bid_over_cap',
+      auctionId: 'lot_near_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    overCapBid.update(doc(bidder1Db, 'auctions', 'lot_near_cap'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_over_cap',
+      reserveMet: false,
+      endsAt: Timestamp.fromMillis(nearCapEnds.toMillis() + 120_000),
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(overCapBid, bidder1Db, {
+      bidId: 'bid_over_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_near_cap',
+      amount: 21000,
+    });
+    await assertFails(overCapBid.commit());
+
+    // Recorte exacto a maxEndsAt (+50s) -> PERMITIDO
+    const clampBid = writeBatch(bidder1Db);
+    clampBid.set(doc(bidder1Db, 'auctions', 'lot_near_cap', 'bids', 'bid_clamp_ok'), {
+      id: 'bid_clamp_ok',
+      auctionId: 'lot_near_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    clampBid.update(doc(bidder1Db, 'auctions', 'lot_near_cap'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_clamp_ok',
+      reserveMet: false,
+      endsAt: maxCap,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(clampBid, bidder1Db, {
+      bidId: 'bid_clamp_ok',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_near_cap',
+      amount: 21000,
+    });
+    await assertSucceeds(clampBid.commit());
+
+    // Ahora endsAt == maxEndsAt (tope alcanzado): extender de nuevo -> DENEGADO; mantener maxEndsAt -> PERMITIDO
+    const pastCapAttempt = writeBatch(bidder2Db);
+    pastCapAttempt.set(doc(bidder2Db, 'auctions', 'lot_near_cap', 'bids', 'bid_past_cap'), {
+      id: 'bid_past_cap',
+      auctionId: 'lot_near_cap',
+      bidderId: 'bidder2',
+      bidderName: 'Pujador 2',
+      amount: 26000,
+      createdAt: serverTimestamp(),
+    });
+    pastCapAttempt.update(doc(bidder2Db, 'auctions', 'lot_near_cap'), {
+      currentBid: 26000,
+      bidCount: 2,
+      highestBidderId: 'bidder2',
+      highestBidderName: 'Pujador 2',
+      lastBidId: 'bid_past_cap',
+      reserveMet: true,
+      endsAt: Timestamp.fromMillis(maxCap.toMillis() + 120_000),
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(pastCapAttempt, bidder2Db, {
+      bidId: 'bid_past_cap',
+      bidderId: 'bidder2',
+      bidderName: 'Pujador 2',
+      auctionId: 'lot_near_cap',
+      amount: 26000,
+    });
+    await assertFails(pastCapAttempt.commit());
+
+    // Mantener endsAt == maxEndsAt y superar reserva (26.000 >= 25.000 => reserveMet: true) -> PERMITIDO
+    const atCapOk = writeBatch(bidder2Db);
+    atCapOk.set(doc(bidder2Db, 'auctions', 'lot_near_cap', 'bids', 'bid_at_cap_ok'), {
+      id: 'bid_at_cap_ok',
+      auctionId: 'lot_near_cap',
+      bidderId: 'bidder2',
+      bidderName: 'Pujador 2',
+      amount: 26000,
+      createdAt: serverTimestamp(),
+    });
+    atCapOk.update(doc(bidder2Db, 'auctions', 'lot_near_cap'), {
+      currentBid: 26000,
+      bidCount: 2,
+      highestBidderId: 'bidder2',
+      highestBidderName: 'Pujador 2',
+      lastBidId: 'bid_at_cap_ok',
+      reserveMet: true,
+      endsAt: maxCap,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(atCapOk, bidder2Db, {
+      bidId: 'bid_at_cap_ok',
+      bidderId: 'bidder2',
+      bidderName: 'Pujador 2',
+      auctionId: 'lot_near_cap',
+      amount: 26000,
+    });
+    await assertSucceeds(atCapOk.commit());
+
+    // 2. Subasta legada sin maxEndsAt cuyo endsAt ya alcanzó el techo legado (startsAt + 31d)
+    const legacyStarts = Timestamp.fromMillis(baseMs - 31 * 86400_000 + 60_000);
+    const legacyAtCapEnd = Timestamp.fromMillis(legacyStarts.toMillis() + 31 * 86400_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_legacy_cap'),
+        makeAuctionDoc('lot_legacy_cap', 'seller1', {
+          startsAt: legacyStarts,
+          endsAt: legacyAtCapEnd,
+        })
+      );
+      await setDoc(
+        doc(dbOf(ctx), 'auctions', 'lot_legacy_cap', 'private', 'details'),
+        makePrivateDetailsDoc('lot_legacy_cap', 'seller1', 25000)
+      );
+    });
+
+    // Extender por encima del techo legado -> DENEGADO
+    const legacyOver = writeBatch(bidder1Db);
+    legacyOver.set(doc(bidder1Db, 'auctions', 'lot_legacy_cap', 'bids', 'bid_leg_over'), {
+      id: 'bid_leg_over',
+      auctionId: 'lot_legacy_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    legacyOver.update(doc(bidder1Db, 'auctions', 'lot_legacy_cap'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_leg_over',
+      reserveMet: false,
+      endsAt: Timestamp.fromMillis(legacyAtCapEnd.toMillis() + 120_000),
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(legacyOver, bidder1Db, {
+      bidId: 'bid_leg_over',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_legacy_cap',
+      amount: 21000,
+    });
+    await assertFails(legacyOver.commit());
+
+    // Mantener endsAt sin retroceder en subasta legada en el techo -> PERMITIDO
+    const legacyOk = writeBatch(bidder1Db);
+    legacyOk.set(doc(bidder1Db, 'auctions', 'lot_legacy_cap', 'bids', 'bid_leg_ok'), {
+      id: 'bid_leg_ok',
+      auctionId: 'lot_legacy_cap',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    legacyOk.update(doc(bidder1Db, 'auctions', 'lot_legacy_cap'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_leg_ok',
+      reserveMet: false,
+      endsAt: legacyAtCapEnd,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(legacyOk, bidder1Db, {
+      bidId: 'bid_leg_ok',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_legacy_cap',
+      amount: 21000,
+    });
+    await assertSucceeds(legacyOk.commit());
+  });
+});
+
+async function assertSemanticFails(promise: Promise<unknown>): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeDefined();
+  const message = caught instanceof Error ? caught.message : String(caught);
+  expect(message).toMatch(/PERMISSION_DENIED|permission-denied/i);
+  expect(message).not.toMatch(/1000 expressions|maximum of 1000|evaluation error/i);
+}
+
+function makeTwelveHighlights(): string[] {
+  return Array.from({ length: 12 }, (_, idx) => `Elemento destacado verificable numero ${idx + 1}`);
+}
+
+function makeTwelveGalleryImages(): string[] {
+  return Array.from(
+    { length: 12 },
+    (_, idx) => `https://res.cloudinary.com/demo/image/upload/v1/car_photo_${idx + 1}.jpg`
+  );
+}
+
+describe('10. Bloque 1 — Optimización de reglas, estrés 12+12, validación por acción y documentos históricos', () => {
+  it('OPT-01: bloquea create directo desde cliente en Rutas A (draft), B (admin->active) y C (v2->pending_review) con 12+12 (Alternativa B)', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const highlights12 = makeTwelveHighlights();
+    const gallery12 = makeTwelveGalleryImages();
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const maxEndsAt = Timestamp.fromMillis(endsAt.toMillis() + 3600_000);
+
+    // Ruta A: borrador (draft) -> DENEGADO semántico desde cliente
+    const draftDoc = makeAuctionDoc('lot_stress_draft', 'seller1', {
+      status: 'draft',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+      startsAt: serverTimestamp(),
+      endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    delete draftDoc.sellerDeclarationAt;
+    const draftBatch = writeBatch(sellerDb);
+    draftBatch.set(doc(sellerDb, 'auctions', 'lot_stress_draft'), draftDoc);
+    draftBatch.set(
+      doc(sellerDb, 'auctions', 'lot_stress_draft', 'private', 'details'),
+      makePrivateDetailsDoc('lot_stress_draft', 'seller1', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSemanticFails(draftBatch.commit());
+
+    // Ruta B: publicación directa admin -> active -> DENEGADO semántico desde cliente
+    const directDoc = makeAuctionDoc('lot_stress_direct', 'ownerAdmin', {
+      status: 'active',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'ownerAdmin',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      maxEndsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const directBatch = writeBatch(ownerDb);
+    directBatch.set(doc(ownerDb, 'auctions', 'lot_stress_direct'), directDoc);
+    directBatch.set(
+      doc(ownerDb, 'auctions', 'lot_stress_direct', 'private', 'details'),
+      makePrivateDetailsDoc('lot_stress_direct', 'ownerAdmin', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    directBatch.set(
+      doc(ownerDb, 'auctions', 'lot_stress_direct', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(directDoc, 'ownerAdmin', 'Propietario')
+    );
+    directBatch.set(doc(ownerDb, 'auditLogs', 'log_sub_lot_stress_direct'), {
+      id: 'log_sub_lot_stress_direct',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_stress_direct',
+      summary: 'Intento directo Ruta B.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(directBatch.commit());
+
+    // Ruta C v2 -> DENEGADO semántico desde cliente
+    const v2Doc = makeAuctionDoc('lot_stress_v2', 'seller1', {
+      status: 'pending_review',
+      version: 2,
+      previousVersionId: 'lot_rejected',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const v2Batch = writeBatch(sellerDb);
+    v2Batch.set(doc(sellerDb, 'auctions', 'lot_stress_v2'), v2Doc);
+    v2Batch.set(
+      doc(sellerDb, 'auctions', 'lot_stress_v2', 'private', 'details'),
+      makePrivateDetailsDoc('lot_stress_v2', 'seller1', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    v2Batch.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_stress_v2'), {
+      id: 'log_sub_lot_stress_v2',
+      actorId: 'seller1',
+      actorName: 'Vendedor Verificado',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_stress_v2',
+      summary: 'Intento directo Ruta C.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(v2Batch.commit());
+  });
+
+  it('OPT-02: bloquea update directo desde cliente en Acciones 4a (draft->draft) y 4b (draft->pending_review y draft->active)', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const highlights12 = makeTwelveHighlights();
+    const gallery12 = makeTwelveGalleryImages();
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const maxEndsAt = Timestamp.fromMillis(endsAt.toMillis() + 3600_000);
+
+    // Acción 4a -> DENEGADA desde cliente
+    await assertSemanticFails(
+      updateDoc(doc(sellerDb, 'auctions', 'lot_draft'), {
+        title: 'Intento directo 4a desde cliente',
+        highlights: highlights12,
+        coverImage: gallery12[0],
+        galleryImages: gallery12,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Acción 4b (usuario) -> DENEGADA desde cliente
+    const submit4bPending = writeBatch(sellerDb);
+    submit4bPending.update(doc(sellerDb, 'auctions', 'lot_draft'), {
+      status: 'pending_review',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    submit4bPending.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_draft'), {
+      id: 'log_sub_lot_draft',
+      actorId: 'seller1',
+      actorName: 'Vendedor Verificado',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_draft',
+      summary: 'Intento directo 4b.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(submit4bPending.commit());
+
+    // Acción 4b (admin: draft -> active) -> DENEGADA desde cliente
+    const adminDraftDoc = makeAuctionDoc('lot_admin_draft_12', 'ownerAdmin', {
+      status: 'draft',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+    });
+    delete adminDraftDoc.sellerDeclarationAt;
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'auctions', 'lot_admin_draft_12'), adminDraftDoc);
+      await setDoc(
+        doc(db, 'auctions', 'lot_admin_draft_12', 'private', 'details'),
+        makePrivateDetailsDoc('lot_admin_draft_12', 'ownerAdmin', 25000)
+      );
+    });
+
+    const submit4bActive = writeBatch(ownerDb);
+    submit4bActive.update(doc(ownerDb, 'auctions', 'lot_admin_draft_12'), {
+      status: 'active',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'ownerAdmin',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      maxEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    submit4bActive.set(
+      doc(ownerDb, 'auctions', 'lot_admin_draft_12', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(adminDraftDoc, 'ownerAdmin', 'Propietario')
+    );
+    submit4bActive.set(doc(ownerDb, 'auditLogs', 'log_sub_lot_admin_draft_12'), {
+      id: 'log_sub_lot_admin_draft_12',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_admin_draft_12',
+      summary: 'Intento directo 4b admin.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(submit4bActive.commit());
+  });
+
+  it('OPT-03: bloquea 1a/1b/1c directos desde cliente y permite Acciones 1d, 2 y 3 sobre subastas activas con 12 highlights + 12 galleryImages', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const highlights12 = makeTwelveHighlights();
+    const gallery12 = makeTwelveGalleryImages();
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const maxEndsAt = Timestamp.fromMillis(endsAt.toMillis() + 3600_000);
+
+    const pendingApproveDoc = makeAuctionDoc('lot_12_approve', 'seller1', {
+      status: 'pending_review',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+    });
+    const activeDoc12 = makeAuctionDoc('lot_12_active', 'seller1', {
+      status: 'active',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      endsAt,
+      maxEndsAt,
+    });
+    const pendingRejectDoc = makeAuctionDoc('lot_12_reject', 'seller1', {
+      status: 'pending_review',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+    });
+    const activeCancelDoc = makeAuctionDoc('lot_12_cancel', 'seller1', {
+      status: 'active',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+    });
+    const activeCloseDoc = makeAuctionDoc('lot_12_close', 'seller1', {
+      status: 'active',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      currentBid: 26000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_12_close',
+      reserveMet: true,
+      endsAt: Timestamp.fromMillis(baseMs - 60_000),
+    });
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      for (const item of [
+        pendingApproveDoc,
+        activeDoc12,
+        pendingRejectDoc,
+        activeCancelDoc,
+        activeCloseDoc,
+      ]) {
+        const id = item.id as string;
+        await setDoc(doc(db, 'auctions', id), item);
+        await setDoc(
+          doc(db, 'auctions', id, 'private', 'details'),
+          makePrivateDetailsDoc(id, 'seller1', 25000)
+        );
+      }
+    });
+
+    // Acción 1a directa -> DENEGADA (trasladada a backend)
+    const b1a = writeBatch(ownerDb);
+    b1a.update(doc(ownerDb, 'auctions', 'lot_12_approve'), {
+      status: 'active',
+      startsAt: serverTimestamp(),
+      endsAt,
+      maxEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    b1a.set(
+      doc(ownerDb, 'auctions', 'lot_12_approve', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(pendingApproveDoc, 'ownerAdmin', 'Propietario')
+    );
+    b1a.set(doc(ownerDb, 'auditLogs', 'log_approve_lot_12_approve'), {
+      id: 'log_approve_lot_12_approve',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_approve',
+      targetType: 'auction',
+      targetId: 'lot_12_approve',
+      summary: 'Intento directo 1a.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(b1a.commit());
+
+    // Acción 1d: featured / promoted sobre subasta activa (12+12) -> PERMITIDA
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_12_active'), {
+        featured: true,
+        promoted: true,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Acción 2: puja atómica sobre subasta activa (12+12) -> PERMITIDA
+    const b2 = writeBatch(bidderDb);
+    b2.set(doc(bidderDb, 'auctions', 'lot_12_active', 'bids', 'bid_12_ok'), {
+      id: 'bid_12_ok',
+      auctionId: 'lot_12_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 26000,
+      createdAt: serverTimestamp(),
+    });
+    b2.update(doc(bidderDb, 'auctions', 'lot_12_active'), {
+      currentBid: 26000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_12_ok',
+      reserveMet: true,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(b2, bidderDb, {
+      bidId: 'bid_12_ok',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_12_active',
+      amount: 26000,
+    });
+    await assertSucceeds(b2.commit());
+
+    // Acción 1b directa -> DENEGADA (trasladada a backend)
+    const b1b = writeBatch(ownerDb);
+    b1b.update(doc(ownerDb, 'auctions', 'lot_12_reject'), {
+      status: 'rejected',
+      cancelReason: 'Falta informe oficial de mantenimiento',
+      updatedAt: serverTimestamp(),
+    });
+    b1b.set(doc(ownerDb, 'auditLogs', 'log_reject_lot_12_reject'), {
+      id: 'log_reject_lot_12_reject',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_reject',
+      targetType: 'auction',
+      targetId: 'lot_12_reject',
+      summary: 'Intento directo 1b.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(b1b.commit());
+
+    // Acción 1c directa -> DENEGADA (trasladada a backend)
+    const b1c = writeBatch(ownerDb);
+    b1c.update(doc(ownerDb, 'auctions', 'lot_12_cancel'), {
+      status: 'cancelled',
+      cancelReason: 'Incidencia administrativa verificada',
+      updatedAt: serverTimestamp(),
+    });
+    b1c.set(doc(ownerDb, 'auditLogs', 'log_cancel_lot_12_cancel'), {
+      id: 'log_cancel_lot_12_cancel',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_cancel',
+      targetType: 'auction',
+      targetId: 'lot_12_cancel',
+      summary: 'Intento directo 1c.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(b1c.commit());
+
+    // Acción 3: cerrar active vencida -> ended_sold (12+12) -> PERMITIDA
+    await assertSucceeds(
+      updateDoc(doc(bidderDb, 'auctions', 'lot_12_close'), {
+        status: 'ended_sold',
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('OPT-04: bloquea toda creación directa desde cliente en /auctions sin superar límite de expresiones', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const gallery12 = makeTwelveGalleryImages();
+    const highlights12 = makeTwelveHighlights();
+
+    const createDraftAttempt = (id: string, overrides: Record<string, unknown>) => {
+      const d = makeAuctionDoc(id, 'seller1', {
+        status: 'draft',
+        sellerDeclarationAccepted: false,
+        sellerDeclarationUserId: '',
+        startsAt: serverTimestamp(),
+        endsAt,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        ...overrides,
+      });
+      delete d.sellerDeclarationAt;
+      const b = writeBatch(sellerDb);
+      b.set(doc(sellerDb, 'auctions', id), d);
+      b.set(
+        doc(sellerDb, 'auctions', id, 'private', 'details'),
+        makePrivateDetailsDoc(id, 'seller1', 25000, {
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      return b.commit();
+    };
+
+    for (const count of [0, 5, 11]) {
+      const gl = gallery12.slice(0, Math.max(1, count));
+      await assertSemanticFails(
+        createDraftAttempt(`lot_arr_closed_${count}`, {
+          highlights: highlights12.slice(0, count),
+          coverImage: gl[0],
+          galleryImages: gl,
+        })
+      );
+    }
+  });
+
+  it('OPT-05: valida rechazos semánticos de esquema en create y de tipos/rangos en acciones 1b, 1c, 1d y 2', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+
+    // Create sin campo obligatorio (title ausente) -> DENEGADO semántico
+    const missingTitle = makeAuctionDoc('lot_no_title', 'seller1', {
+      status: 'draft',
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+      startsAt: serverTimestamp(),
+      endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    delete missingTitle.sellerDeclarationAt;
+    delete missingTitle.title;
+    const missingBatch = writeBatch(sellerDb);
+    missingBatch.set(doc(sellerDb, 'auctions', 'lot_no_title'), missingTitle);
+    missingBatch.set(
+      doc(sellerDb, 'auctions', 'lot_no_title', 'private', 'details'),
+      makePrivateDetailsDoc('lot_no_title', 'seller1', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSemanticFails(missingBatch.commit());
+
+    // Create con campo extra no autorizado -> DENEGADO semántico
+    const extraField = makeAuctionDoc('lot_extra_field', 'seller1', {
+      status: 'draft',
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+      startsAt: serverTimestamp(),
+      endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      unauthorizedExtra: 'evil',
+    });
+    delete extraField.sellerDeclarationAt;
+    const extraBatch = writeBatch(sellerDb);
+    extraBatch.set(doc(sellerDb, 'auctions', 'lot_extra_field'), extraField);
+    extraBatch.set(
+      doc(sellerDb, 'auctions', 'lot_extra_field', 'private', 'details'),
+      makePrivateDetailsDoc('lot_extra_field', 'seller1', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSemanticFails(extraBatch.commit());
+
+    // Acción 1b: cancelReason > 500 chars -> DENEGADO semántico
+    const rejectTooLong = writeBatch(ownerDb);
+    rejectTooLong.update(doc(ownerDb, 'auctions', 'lot_pending'), {
+      status: 'rejected',
+      cancelReason: 'r'.repeat(501),
+      updatedAt: serverTimestamp(),
+    });
+    rejectTooLong.set(doc(ownerDb, 'auditLogs', 'log_reject_lot_pending'), {
+      id: 'log_reject_lot_pending',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_reject',
+      targetType: 'auction',
+      targetId: 'lot_pending',
+      summary: 'Motivo demasiado largo',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(rejectTooLong.commit());
+
+    // Acción 1c: cancelReason no-string -> DENEGADO semántico
+    const cancelNonString = writeBatch(ownerDb);
+    cancelNonString.update(doc(ownerDb, 'auctions', 'lot_active'), {
+      status: 'cancelled',
+      cancelReason: 12345,
+      updatedAt: serverTimestamp(),
+    });
+    cancelNonString.set(doc(ownerDb, 'auditLogs', 'log_cancel_lot_active'), {
+      id: 'log_cancel_lot_active',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_cancel',
+      targetType: 'auction',
+      targetId: 'lot_active',
+      summary: 'Motivo no string',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(cancelNonString.commit());
+
+    // Acción 1d: featured no booleano y promoted no booleano -> DENEGADO semántico
+    await assertSemanticFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_active'), {
+        featured: 'true',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSemanticFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_active'), {
+        promoted: 1,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Acción 2: currentBid > 50.000.000, bidCount decimal, highestBidderName > 80 y reserveMet string
+    const lotSnap = await getDoc(doc(bidderDb, 'auctions', 'lot_active'));
+    const activeEndsAt = lotSnap.data()!.endsAt as Timestamp;
+
+    const badBidAmount = writeBatch(bidderDb);
+    badBidAmount.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_over_50m'), {
+      id: 'bid_over_50m',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 50000001,
+      createdAt: serverTimestamp(),
+    });
+    badBidAmount.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 50000001,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_over_50m',
+      reserveMet: true,
+      endsAt: activeEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(badBidAmount, bidderDb, {
+      bidId: 'bid_over_50m',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 50000001,
+    });
+    await assertSemanticFails(badBidAmount.commit());
+
+    const badBidFloatCount = writeBatch(bidderDb);
+    badBidFloatCount.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_float_cnt'), {
+      id: 'bid_float_cnt',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    badBidFloatCount.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1.5,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_float_cnt',
+      reserveMet: false,
+      endsAt: activeEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(badBidFloatCount, bidderDb, {
+      bidId: 'bid_float_cnt',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSemanticFails(badBidFloatCount.commit());
+
+    const badBidderName = writeBatch(bidderDb);
+    badBidderName.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_long_name'), {
+      id: 'bid_long_name',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    badBidderName.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'N'.repeat(81),
+      lastBidId: 'bid_long_name',
+      reserveMet: false,
+      endsAt: activeEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(badBidderName, bidderDb, {
+      bidId: 'bid_long_name',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSemanticFails(badBidderName.commit());
+
+    const badReserveType = writeBatch(bidderDb);
+    badReserveType.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_str_res'), {
+      id: 'bid_str_res',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    badReserveType.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_str_res',
+      reserveMet: 'false',
+      endsAt: activeEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(badReserveType, bidderDb, {
+      bidId: 'bid_str_res',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSemanticFails(badReserveType.commit());
+  });
+
+  it('OPT-06: bloquea operaciones sobre documentos históricos o corruptos en Acciones 1a, 2 y 4b', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const maxEndsAt = Timestamp.fromMillis(endsAt.toMillis() + 3600_000);
+
+    const corruptPending = makeAuctionDoc('lot_corrupt_pending', 'seller1', {
+      status: 'pending_review',
+      sellerDeclarationAccepted: false,
+      minIncrement: 0,
+    });
+    const corruptActive = makeAuctionDoc('lot_corrupt_active', 'seller1', {
+      status: 'active',
+      minIncrement: 0,
+      startingPrice: 50,
+    });
+    const corruptDraft = makeAuctionDoc('lot_corrupt_draft', 'seller1', {
+      status: 'draft',
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+      galleryImages: [SAMPLE_IMAGE_URL, 'http://bad-untrusted-url.example/x.jpg'],
+      youtubeVideoId: 'INVALID_YT_ID_TOO_LONG',
+    });
+    delete corruptDraft.sellerDeclarationAt;
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'auctions', 'lot_corrupt_pending'), corruptPending);
+      await setDoc(
+        doc(db, 'auctions', 'lot_corrupt_pending', 'private', 'details'),
+        makePrivateDetailsDoc('lot_corrupt_pending', 'seller1', 25000)
+      );
+      await setDoc(doc(db, 'auctions', 'lot_corrupt_active'), corruptActive);
+      await setDoc(
+        doc(db, 'auctions', 'lot_corrupt_active', 'private', 'details'),
+        makePrivateDetailsDoc('lot_corrupt_active', 'seller1', 25000)
+      );
+      await setDoc(doc(db, 'auctions', 'lot_corrupt_draft'), corruptDraft);
+      await setDoc(
+        doc(db, 'auctions', 'lot_corrupt_draft', 'private', 'details'),
+        makePrivateDetailsDoc('lot_corrupt_draft', 'seller1', 25000)
+      );
+    });
+
+    // Acción 1a sobre pending_review corrupto -> DENEGADO semántico
+    const approveCorrupt = writeBatch(ownerDb);
+    approveCorrupt.update(doc(ownerDb, 'auctions', 'lot_corrupt_pending'), {
+      status: 'active',
+      startsAt: serverTimestamp(),
+      endsAt,
+      maxEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    approveCorrupt.set(
+      doc(ownerDb, 'auctions', 'lot_corrupt_pending', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(corruptPending, 'ownerAdmin', 'Propietario')
+    );
+    approveCorrupt.set(doc(ownerDb, 'auditLogs', 'log_approve_lot_corrupt_pending'), {
+      id: 'log_approve_lot_corrupt_pending',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_approve',
+      targetType: 'auction',
+      targetId: 'lot_corrupt_pending',
+      summary: 'Intento de aprobación sobre documento corrupto',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(approveCorrupt.commit());
+
+    // Acción 2 sobre active corrupto (minIncrement: 0, startingPrice: 50) -> DENEGADO semántico
+    const bidCorrupt = writeBatch(bidderDb);
+    bidCorrupt.set(doc(bidderDb, 'auctions', 'lot_corrupt_active', 'bids', 'bid_corrupt_1'), {
+      id: 'bid_corrupt_1',
+      auctionId: 'lot_corrupt_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 1000,
+      createdAt: serverTimestamp(),
+    });
+    bidCorrupt.update(doc(bidderDb, 'auctions', 'lot_corrupt_active'), {
+      currentBid: 1000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_corrupt_1',
+      reserveMet: false,
+      endsAt: corruptActive.endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(bidCorrupt, bidderDb, {
+      bidId: 'bid_corrupt_1',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_corrupt_active',
+      amount: 1000,
+    });
+    await assertSemanticFails(bidCorrupt.commit());
+
+    // Acción 4b intentando enviar un borrador histórico corrupto SIN tocar galleryImages ni youtubeVideoId -> DENEGADO semántico
+    const submitCorruptDraft = writeBatch(sellerDb);
+    submitCorruptDraft.update(doc(sellerDb, 'auctions', 'lot_corrupt_draft'), {
+      status: 'pending_review',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    submitCorruptDraft.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_corrupt_draft'), {
+      id: 'log_sub_lot_corrupt_draft',
+      actorId: 'seller1',
+      actorName: 'Vendedor Verificado',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_corrupt_draft',
+      summary: 'Intento de envío de borrador corrupto',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(submitCorruptDraft.commit());
+  });
+
+  it('OPT-07: confirma paridad 1:1 de /auctions en firestore.dev.rules (cierre de create/moderación + pujas/cierre operativos)', async () => {
+    const highlights12 = makeTwelveHighlights();
+    const gallery12 = makeTwelveGalleryImages();
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const maxEndsAt = Timestamp.fromMillis(endsAt.toMillis() + 3600_000);
+
+    // Sembrar en devTestEnv para verificar paridad real de firestore.dev.rules
+    await devTestEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'platformSettings', 'config'), makePlatformSettings());
+      await setDoc(doc(db, 'users', 'ownerAdmin'), makeUserDoc('ownerAdmin', OWNER_EMAIL));
+      await setDoc(doc(db, 'users', 'seller1'), makeUserDoc('seller1', 'seller@autosubastas.es'));
+      await setDoc(doc(db, 'users', 'bidder1'), makeUserDoc('bidder1', 'bidder1@autosubastas.es'));
+      await setDoc(
+        doc(db, 'auctions', 'lot_dev_active_12'),
+        makeAuctionDoc('lot_dev_active_12', 'seller1', {
+          status: 'active',
+          highlights: highlights12,
+          galleryImages: gallery12,
+          coverImage: gallery12[0],
+          endsAt,
+          maxEndsAt,
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_dev_active_12', 'private', 'details'),
+        makePrivateDetailsDoc('lot_dev_active_12', 'seller1', 25000)
+      );
+    });
+
+    const devOwnerDb = dbOf(devAuthCtx('ownerAdmin', OWNER_EMAIL));
+    const devBidderDb = dbOf(devAuthCtx('bidder1', 'bidder1@autosubastas.es'));
+
+    // Create directo en /auctions también cerrado en dev
+    const devDirectDoc = makeAuctionDoc('lot_dev_stress_12', 'ownerAdmin', {
+      status: 'active',
+      highlights: highlights12,
+      galleryImages: gallery12,
+      coverImage: gallery12[0],
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'ownerAdmin',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      maxEndsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const devBatch = writeBatch(devOwnerDb);
+    devBatch.set(doc(devOwnerDb, 'auctions', 'lot_dev_stress_12'), devDirectDoc);
+    devBatch.set(
+      doc(devOwnerDb, 'auctions', 'lot_dev_stress_12', 'private', 'details'),
+      makePrivateDetailsDoc('lot_dev_stress_12', 'ownerAdmin', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSemanticFails(devBatch.commit());
+
+    // Acción 1d y Acción 2 siguen operativas en dev con 12+12
+    await assertSucceeds(
+      updateDoc(doc(devOwnerDb, 'auctions', 'lot_dev_active_12'), {
+        featured: true,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    const devBid = writeBatch(devBidderDb);
+    devBid.set(doc(devBidderDb, 'auctions', 'lot_dev_active_12', 'bids', 'bid_dev_12'), {
+      id: 'bid_dev_12',
+      auctionId: 'lot_dev_active_12',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 26000,
+      createdAt: serverTimestamp(),
+    });
+    devBid.update(doc(devBidderDb, 'auctions', 'lot_dev_active_12'), {
+      currentBid: 26000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_dev_12',
+      reserveMet: true,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(devBid, devBidderDb, {
+      bidId: 'bid_dev_12',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_dev_active_12',
+      amount: 26000,
+    });
+    await assertSucceeds(devBid.commit());
+
+    // Equivalente a IMM-02: propietario intentando editar title en pending_review -> DENEGADO semántico
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    await assertSemanticFails(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_pending'), {
+        title: 'Título manipulado en pending',
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+});
+
+describe('11. Bloque 1 — Correcciones de Segunda Auditoría (SEC-01 a SEC-06)', () => {
+  it('SEC-01: bloquea create Ruta C y update 4b con 12+12 emojis/§¶§ desde cliente (delegado al backend UTF-16 nativo)', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const gallery12 = makeTwelveGalleryImages();
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const hl12AllEmoji = Array.from(
+      { length: 12 },
+      (_, idx) => `🚗 Destacado #${idx + 1} §¶§ 🔥✅`
+    );
+
+    const createEmojiDoc = makeAuctionDoc('lot_sec01_create_v2', 'seller1', {
+      status: 'pending_review',
+      version: 2,
+      previousVersionId: 'lot_rejected',
+      title: 'Porsche 911 Carrera 🚗 1986 Nacional',
+      highlights: hl12AllEmoji,
+      coverImage: gallery12[0],
+      galleryImages: gallery12,
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const bCreate = writeBatch(sellerDb);
+    bCreate.set(doc(sellerDb, 'auctions', 'lot_sec01_create_v2'), createEmojiDoc);
+    bCreate.set(
+      doc(sellerDb, 'auctions', 'lot_sec01_create_v2', 'private', 'details'),
+      makePrivateDetailsDoc('lot_sec01_create_v2', 'seller1', 25000, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    bCreate.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_sec01_create_v2'), {
+      id: 'log_sub_lot_sec01_create_v2',
+      actorId: 'seller1',
+      actorName: 'Vendedor Verificado',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_sec01_create_v2',
+      summary: 'Intento directo Ruta C.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(bCreate.commit());
+
+    const b4b = writeBatch(sellerDb);
+    b4b.update(doc(sellerDb, 'auctions', 'lot_draft'), {
+      status: 'pending_review',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    b4b.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_draft'), {
+      id: 'log_sub_lot_draft',
+      actorId: 'seller1',
+      actorName: 'Vendedor Verificado',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_draft',
+      summary: 'Intento directo 4b.',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(b4b.commit());
+  });
+
+  it('SEC-02: bloquea aprobación directa (Acción 1a) desde cliente tanto para pending_review corruptos como íntegros (Alternativa B)', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const gallery12 = makeTwelveGalleryImages();
+    const hl12 = Array.from({ length: 12 }, (_, idx) => `🚗 Destacado íntegro ${idx + 1}`);
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+    const maxEndsAt = Timestamp.fromMillis(endsAt.toMillis() + 3600_000);
+
+    const validPending12 = makeAuctionDoc('lot_sec02_valid_12', 'seller1', {
+      status: 'pending_review',
+      highlights: hl12,
+      coverImage: gallery12[0],
+      galleryImages: gallery12,
+    });
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'auctions', 'lot_sec02_valid_12'), validPending12);
+      await setDoc(
+        doc(db, 'auctions', 'lot_sec02_valid_12', 'private', 'details'),
+        makePrivateDetailsDoc('lot_sec02_valid_12', 'seller1', 25000)
+      );
+    });
+
+    const b = writeBatch(ownerDb);
+    b.update(doc(ownerDb, 'auctions', 'lot_sec02_valid_12'), {
+      status: 'active',
+      startsAt: serverTimestamp(),
+      endsAt,
+      maxEndsAt,
+      updatedAt: serverTimestamp(),
+    });
+    b.set(
+      doc(ownerDb, 'auctions', 'lot_sec02_valid_12', 'snapshots', 'approved'),
+      makeApprovedSnapshotDoc(validPending12, 'ownerAdmin', 'Propietario')
+    );
+    b.set(doc(ownerDb, 'auditLogs', 'log_approve_lot_sec02_valid_12'), {
+      id: 'log_approve_lot_sec02_valid_12',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_approve',
+      targetType: 'auction',
+      targetId: 'lot_sec02_valid_12',
+      summary: 'Intento directo 1a',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(b.commit());
+  });
+
+  it('SEC-03: exige coherencia exacta entre highestBidderName y bids.bidderName y bloquea nombres vacíos o cortos en Acción 2', async () => {
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const lotSnap = await getDoc(doc(bidderDb, 'auctions', 'lot_active'));
+    const activeEndsAt = lotSnap.data()!.endsAt as Timestamp;
+
+    const attemptBid = (bidId: string, bidDocName: string, auctionLeaderName: string) => {
+      const b = writeBatch(bidderDb);
+      b.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', bidId), {
+        id: bidId,
+        auctionId: 'lot_active',
+        bidderId: 'bidder1',
+        bidderName: bidDocName,
+        amount: 21000,
+        createdAt: serverTimestamp(),
+      });
+      b.update(doc(bidderDb, 'auctions', 'lot_active'), {
+        currentBid: 21000,
+        bidCount: 1,
+        highestBidderId: 'bidder1',
+        highestBidderName: auctionLeaderName,
+        lastBidId: bidId,
+        reserveMet: false,
+        endsAt: activeEndsAt,
+        updatedAt: serverTimestamp(),
+      });
+      addBidAuditLog(b, bidderDb, {
+        bidId,
+        bidderId: 'bidder1',
+        bidderName: bidDocName,
+        auctionId: 'lot_active',
+        amount: 21000,
+      });
+      return b.commit();
+    };
+
+    // 1. highestBidderName vacío -> DENEGADO semántico
+    await assertSemanticFails(attemptBid('bid_sec03_empty', 'Pujador 1', ''));
+
+    // 2. highestBidderName de 1 carácter -> DENEGADO semántico
+    await assertSemanticFails(attemptBid('bid_sec03_short', 'Pujador 1', 'P'));
+
+    // 3. highestBidderName distinto a bids.bidderName (suplantación visual) -> DENEGADO semántico
+    await assertSemanticFails(attemptBid('bid_sec03_mismatch', 'Pujador 1', 'Administrador Oficial'));
+
+    // 4. Coincidencia exacta -> PERMITIDO
+    await assertSucceeds(attemptBid('bid_sec03_ok', 'Pujador 1', 'Pujador 1'));
+  });
+
+  it('SEC-04: bloquea Acciones 4a y 4b directas desde cliente (incluso para borradores v2 legítimos — Alternativa B)', async () => {
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const baseMs = nowFloorSecMs();
+    const endsAt = Timestamp.fromMillis(baseMs + 7 * 86400_000);
+
+    const validV2Draft = makeAuctionDoc('lot_sec04_valid_v2', 'seller1', {
+      status: 'draft',
+      sellerDeclarationAccepted: false,
+      sellerDeclarationUserId: '',
+      version: 2,
+      previousVersionId: 'lot_rejected',
+    });
+    delete validV2Draft.sellerDeclarationAt;
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(doc(db, 'auctions', 'lot_sec04_valid_v2'), validV2Draft);
+      await setDoc(
+        doc(db, 'auctions', 'lot_sec04_valid_v2', 'private', 'details'),
+        makePrivateDetailsDoc('lot_sec04_valid_v2', 'seller1', 25000)
+      );
+    });
+
+    // Acción 4a directa -> DENEGADA
+    await assertSemanticFails(
+      updateDoc(doc(sellerDb, 'auctions', 'lot_sec04_valid_v2'), {
+        title: 'Intento directo 4a',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Acción 4b directa -> DENEGADA
+    const b = writeBatch(sellerDb);
+    b.update(doc(sellerDb, 'auctions', 'lot_sec04_valid_v2'), {
+      status: 'pending_review',
+      sellerDeclarationAccepted: true,
+      sellerDeclarationUserId: 'seller1',
+      sellerDeclarationAt: serverTimestamp(),
+      startsAt: serverTimestamp(),
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    b.set(doc(sellerDb, 'auditLogs', 'log_sub_lot_sec04_valid_v2'), {
+      id: 'log_sub_lot_sec04_valid_v2',
+      actorId: 'seller1',
+      actorName: 'Vendedor Verificado',
+      actorRole: 'user',
+      action: 'auction_submitted',
+      targetType: 'auction',
+      targetId: 'lot_sec04_valid_v2',
+      summary: 'Intento directo 4b v2',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(b.commit());
+  });
+
+  it('SEC-05: impide cerrar subastas vencidas (Acción 3) a usuarios suspendidos o sin perfil /users, y lo permite a cuentas activas', async () => {
+    const suspendedDb = dbOf(authCtx('suspendedUser', 'suspended@autosubastas.es'));
+    const noProfileDb = dbOf(authCtx('ghostVerifiedUser', 'ghost@autosubastas.es'));
+    const activeBidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+
+    const pastEnd = Timestamp.fromMillis(nowFloorSecMs() - 15_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      await setDoc(
+        doc(db, 'auctions', 'lot_sec05_exp'),
+        makeAuctionDoc('lot_sec05_exp', 'seller1', {
+          status: 'active',
+          endsAt: pastEnd,
+          hasReserve: true,
+          reserveMet: false,
+          currentBid: 21000,
+          bidCount: 1,
+          highestBidderId: 'bidder1',
+          highestBidderName: 'Pujador 1',
+          lastBidId: 'bid_sec05_1',
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_sec05_exp', 'private', 'details'),
+        makePrivateDetailsDoc('lot_sec05_exp', 'seller1', 25000)
+      );
+    });
+
+    // 1. Usuario suspendido -> DENEGADO semántico
+    await assertSemanticFails(
+      updateDoc(doc(suspendedDb, 'auctions', 'lot_sec05_exp'), {
+        status: 'ended_no_sale',
+        reserveMet: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 2. Usuario con email verificado pero sin documento en /users/{uid} -> DENEGADO semántico
+    await assertSemanticFails(
+      updateDoc(doc(noProfileDb, 'auctions', 'lot_sec05_exp'), {
+        status: 'ended_no_sale',
+        reserveMet: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 3. Cuenta activa verificada con resultado coherente -> PERMITIDO
+    await assertSucceeds(
+      updateDoc(doc(activeBidderDb, 'auctions', 'lot_sec05_exp'), {
+        status: 'ended_no_sale',
+        reserveMet: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('SEC-06: bloquea escritura directa desde cliente en create, 4a, 4b, 1b (rejected) y 1c (cancelled) (Alternativa B)', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+
+    // Acción 1b (rejected) directa desde cliente -> DENEGADA incluso para propietario
+    const bRej = writeBatch(ownerDb);
+    bRej.update(doc(ownerDb, 'auctions', 'lot_pending'), {
+      status: 'rejected',
+      cancelReason: 'Documentación gráfica insuficiente en revisión',
+      updatedAt: serverTimestamp(),
+    });
+    bRej.set(doc(ownerDb, 'auditLogs', 'log_reject_lot_pending'), {
+      id: 'log_reject_lot_pending',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_reject',
+      targetType: 'auction',
+      targetId: 'lot_pending',
+      summary: 'Intento directo 1b desde cliente',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(bRej.commit());
+
+    // Acción 1c (cancelled) directa desde cliente -> DENEGADA incluso para propietario
+    const bCan = writeBatch(ownerDb);
+    bCan.update(doc(ownerDb, 'auctions', 'lot_active'), {
+      status: 'cancelled',
+      cancelReason: 'Cancelación administrativa justificada',
+      updatedAt: serverTimestamp(),
+    });
+    bCan.set(doc(ownerDb, 'auditLogs', 'log_cancel_lot_active'), {
+      id: 'log_cancel_lot_active',
+      actorId: 'ownerAdmin',
+      actorName: 'Propietario',
+      actorRole: 'admin',
+      action: 'auction_cancel',
+      targetType: 'auction',
+      targetId: 'lot_active',
+      summary: 'Intento directo 1c desde cliente',
+      createdAt: serverTimestamp(),
+    });
+    await assertSemanticFails(bCan.commit());
+  });
+});
+
+describe('12. Alternativa B — Cierre de bypass directo y endurecimiento ADV-01, ADV-03, ADV-06, isAdmin() y /apiIdempotency', () => {
+  it('ALT-B-01: cierra escrituras directas en /private/details, /snapshots/approved, /auditLogs trasladados, notificaciones de moderación y /apiIdempotency (incluso para propietario)', async () => {
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+    const sellerDb = dbOf(authCtx('seller1', 'seller@autosubastas.es'));
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+
+    // 1. /private/details: create y update cerrados para todos; lectura sigue permitida a vendedor y admin, denegada a pujador
+    await assertSucceeds(getDoc(doc(sellerDb, 'auctions', 'lot_active', 'private', 'details')));
+    await assertSucceeds(getDoc(doc(ownerDb, 'auctions', 'lot_active', 'private', 'details')));
+    await assertFails(getDoc(doc(bidderDb, 'auctions', 'lot_active', 'private', 'details')));
+    await assertFails(
+      setDoc(
+        doc(ownerDb, 'auctions', 'lot_new_priv', 'private', 'details'),
+        makePrivateDetailsDoc('lot_new_priv', 'ownerAdmin', 20000, {
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      )
+    );
+    await assertFails(
+      updateDoc(doc(sellerDb, 'auctions', 'lot_draft', 'private', 'details'), {
+        reservePrice: 29000,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 2. /auditLogs: acciones trasladadas al backend bloqueadas desde cliente incluso para propietario
+    for (const [id, action] of [
+      ['log_sub_lot_active', 'auction_submitted'],
+      ['log_approve_lot_pending', 'auction_approve'],
+      ['log_reject_lot_pending', 'auction_reject'],
+      ['log_cancel_lot_active', 'auction_cancel'],
+    ] as const) {
+      await assertFails(
+        setDoc(doc(ownerDb, 'auditLogs', id), {
+          id,
+          actorId: 'ownerAdmin',
+          actorName: 'Propietario',
+          actorRole: 'admin',
+          action,
+          targetType: 'auction',
+          targetId: 'lot_active',
+          summary: 'Intento de bypass de auditoría trasladada',
+          createdAt: serverTimestamp(),
+        })
+      );
+    }
+
+    // 3. /users/{uid}/notifications: tipos de moderación cerrados desde cliente; type='system' sigue operativo
+    for (const modType of ['auction_approved', 'auction_rejected', 'auction_cancelled'] as const) {
+      await assertFails(
+        setDoc(doc(ownerDb, 'users', 'seller1', 'notifications', `ntf_${modType}_lot_active`), {
+          id: `ntf_${modType}_lot_active`,
+          userId: 'seller1',
+          type: modType,
+          title: 'Moderación directa',
+          message: 'Intento directo desde cliente.',
+          auctionId: 'lot_active',
+          read: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+    }
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'users', 'seller1', 'notifications', 'ntf_sys_ok_1'), {
+        id: 'ntf_sys_ok_1',
+        userId: 'seller1',
+        type: 'system',
+        title: 'Aviso del sistema',
+        message: 'Notificación de sistema legítima.',
+        read: false,
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    // 4. /apiIdempotency/{keyId}: lectura y escritura DENEGADAS incluso para propietario
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(dbOf(ctx), 'apiIdempotency', 'seller1_hash123'), {
+        actorUid: 'seller1',
+        status: 'committed',
+      });
+    });
+    await assertFails(getDoc(doc(ownerDb, 'apiIdempotency', 'seller1_hash123')));
+    await assertFails(
+      setDoc(doc(ownerDb, 'apiIdempotency', 'ownerAdmin_hack'), {
+        actorUid: 'ownerAdmin',
+        status: 'committed',
+      })
+    );
+  });
+
+  it('ADV-01: conserva excepción isOwnerAdmin() sin /users/{uid} en Acción 3 y bloquea suspendidos, sin perfil y delegados suspendidos', async () => {
+    const pastEnd = Timestamp.fromMillis(nowFloorSecMs() - 20_000);
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      // Eliminar perfil /users/ownerAdmin para demostrar la excepción legítima de isOwnerAdmin()
+      await deleteDoc(doc(db, 'users', 'ownerAdmin'));
+      await setDoc(
+        doc(db, 'auctions', 'lot_adv01_exp'),
+        makeAuctionDoc('lot_adv01_exp', 'seller1', {
+          status: 'active',
+          endsAt: pastEnd,
+          hasReserve: true,
+          reserveMet: true,
+          currentBid: 26000,
+          bidCount: 1,
+          highestBidderId: 'bidder1',
+          highestBidderName: 'Pujador 1',
+          lastBidId: 'bid_adv01_1',
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_adv01_exp', 'private', 'details'),
+        makePrivateDetailsDoc('lot_adv01_exp', 'seller1', 25000)
+      );
+    });
+
+    const suspendedUserDb = dbOf(authCtx('suspendedUser', 'suspended@autosubastas.es'));
+    const suspendedAdminDb = dbOf(authCtx('suspendedAdmin', 'suspended_mod@autosubastas.es'));
+    const orphanAdminDb = dbOf(authCtx('orphanAdmin', 'orphan_mod@autosubastas.es'));
+    const ghostUserDb = dbOf(authCtx('ghostUser', 'ghost@autosubastas.es'));
+    const ownerDb = dbOf(authCtx('ownerAdmin', OWNER_EMAIL));
+
+    for (const blockedDb of [suspendedUserDb, suspendedAdminDb, orphanAdminDb, ghostUserDb]) {
+      await assertSemanticFails(
+        updateDoc(doc(blockedDb, 'auctions', 'lot_adv01_exp'), {
+          status: 'ended_sold',
+          reserveMet: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+
+    // Propietario sin documento /users/ownerAdmin SÍ puede cerrar la subasta vencida
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'auctions', 'lot_adv01_exp'), {
+        status: 'ended_sold',
+        reserveMet: true,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('ADV-03: impide reutilizar una puja histórica preexistente (exists(bidPath)) y exige id/auctionId/createdAt == request.time en Acción 2', async () => {
+    const bidderDb = dbOf(authCtx('bidder1', 'bidder1@autosubastas.es'));
+    const lotSnap = await getDoc(doc(bidderDb, 'auctions', 'lot_active'));
+    const endsAt = lotSnap.data()!.endsAt as Timestamp;
+
+    // Sembrar una puja histórica preexistente bajo el mismo ID que el atacante intentará reutilizar
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(dbOf(ctx), 'auctions', 'lot_active', 'bids', 'bid_historical_replay'), {
+        id: 'bid_historical_replay',
+        auctionId: 'lot_active',
+        bidderId: 'bidder1',
+        bidderName: 'Pujador 1',
+        amount: 21000,
+        createdAt: Timestamp.fromMillis(nowFloorSecMs() - 300_000),
+      });
+    });
+
+    // 1. Intentar actualizar /auctions reutilizando bid_historical_replay sin crear nueva puja -> DENEGADO
+    const replayBatch = writeBatch(bidderDb);
+    replayBatch.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_historical_replay',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(replayBatch, bidderDb, {
+      bidId: 'bid_historical_replay',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSemanticFails(replayBatch.commit());
+
+    // 2. Intentar sobrescribir/reusar bid_historical_replay en batch -> DENEGADO (update de bid prohibido + !exists)
+    const overwriteBatch = writeBatch(bidderDb);
+    overwriteBatch.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_historical_replay'), {
+      id: 'bid_historical_replay',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    overwriteBatch.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_historical_replay',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(overwriteBatch, bidderDb, {
+      bidId: 'bid_historical_replay',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSemanticFails(overwriteBatch.commit());
+
+    // 3. Nueva puja legítima con createdAt == request.time -> PERMITIDA
+    const freshBatch = writeBatch(bidderDb);
+    freshBatch.set(doc(bidderDb, 'auctions', 'lot_active', 'bids', 'bid_fresh_adv03'), {
+      id: 'bid_fresh_adv03',
+      auctionId: 'lot_active',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    freshBatch.update(doc(bidderDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'bidder1',
+      highestBidderName: 'Pujador 1',
+      lastBidId: 'bid_fresh_adv03',
+      reserveMet: false,
+      endsAt,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(freshBatch, bidderDb, {
+      bidId: 'bid_fresh_adv03',
+      bidderId: 'bidder1',
+      bidderName: 'Pujador 1',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSucceeds(freshBatch.commit());
+  });
+
+  it('ADV-06: isValidActiveUserDoc aplica hasOnly(14) + 8 obligatorias y bloquea perfiles corruptos o con clave 15ª sin romper los 6 campos opcionales válidos', async () => {
+    const pastEnd = Timestamp.fromMillis(nowFloorSecMs() - 15_000);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      // Usuario con clave extra no autorizada (15ª clave / fuera de allowlist)
+      await setDoc(
+        doc(db, 'users', 'extraKeyUser'),
+        makeUserDoc('extraKeyUser', 'extra@autosubastas.es', {
+          unauthorizedExtra: 'boom',
+        })
+      );
+      // Usuario con los 8 campos obligatorios + los 6 opcionales legítimos (= 14 claves exactas)
+      await setDoc(
+        doc(db, 'users', 'fullValidUser'),
+        makeUserDoc('fullValidUser', 'full@autosubastas.es', {
+          phone: '+34600112233',
+          province: 'Madrid',
+          city: 'Madrid',
+          photoURL: 'https://example.com/avatar.jpg',
+          suspendedReason: '',
+          lastAdminAuditLogId: 'log_usr_react_1',
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_adv06_exp'),
+        makeAuctionDoc('lot_adv06_exp', 'seller1', {
+          status: 'active',
+          endsAt: pastEnd,
+          hasReserve: false,
+          reserveMet: false,
+          currentBid: 0,
+          bidCount: 0,
+        })
+      );
+      await setDoc(
+        doc(db, 'auctions', 'lot_adv06_exp', 'private', 'details'),
+        makePrivateDetailsDoc('lot_adv06_exp', 'seller1', 0)
+      );
+    });
+
+    const extraKeyDb = dbOf(authCtx('extraKeyUser', 'extra@autosubastas.es'));
+    const fullValidDb = dbOf(authCtx('fullValidUser', 'full@autosubastas.es'));
+
+    // Usuario con clave extra -> DENEGADO en Acción 3 y en Acción 2
+    await assertSemanticFails(
+      updateDoc(doc(extraKeyDb, 'auctions', 'lot_adv06_exp'), {
+        status: 'ended_no_sale',
+        reserveMet: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    const lotSnap = await getDoc(doc(extraKeyDb, 'auctions', 'lot_active'));
+    const activeEnds = lotSnap.data()!.endsAt as Timestamp;
+    const extraBid = writeBatch(extraKeyDb);
+    extraBid.set(doc(extraKeyDb, 'auctions', 'lot_active', 'bids', 'bid_extra_usr'), {
+      id: 'bid_extra_usr',
+      auctionId: 'lot_active',
+      bidderId: 'extraKeyUser',
+      bidderName: 'Extra Key',
+      amount: 21000,
+      createdAt: serverTimestamp(),
+    });
+    extraBid.update(doc(extraKeyDb, 'auctions', 'lot_active'), {
+      currentBid: 21000,
+      bidCount: 1,
+      highestBidderId: 'extraKeyUser',
+      highestBidderName: 'Extra Key',
+      lastBidId: 'bid_extra_usr',
+      reserveMet: false,
+      endsAt: activeEnds,
+      updatedAt: serverTimestamp(),
+    });
+    addBidAuditLog(extraBid, extraKeyDb, {
+      bidId: 'bid_extra_usr',
+      bidderId: 'extraKeyUser',
+      bidderName: 'Extra Key',
+      auctionId: 'lot_active',
+      amount: 21000,
+    });
+    await assertSemanticFails(extraBid.commit());
+
+    // Usuario con las 14 claves legítimas completas -> PERMITIDO en Acción 3
+    await assertSucceeds(
+      updateDoc(doc(fullValidDb, 'auctions', 'lot_adv06_exp'), {
+        status: 'ended_no_sale',
+        reserveMet: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('ADV-ADMIN: isAdmin() rechaza documentos /admins/{uid} vacíos, incompletos, auto-concedidos, con email distinto o con clave extra', async () => {
+    const now = Timestamp.fromMillis(nowFloorSecMs() - 60_000);
+    const badAdmins: Array<{ uid: string; email: string; adminDoc: Record<string, unknown> }> = [
+      { uid: 'admEmpty', email: 'empty@autosubastas.es', adminDoc: {} },
+      {
+        uid: 'admNoAudit',
+        email: 'noaudit@autosubastas.es',
+        adminDoc: { uid: 'admNoAudit', email: 'noaudit@autosubastas.es', grantedBy: 'ownerAdmin', createdAt: now },
+      },
+      {
+        uid: 'admSelfGrant',
+        email: 'self@autosubastas.es',
+        adminDoc: {
+          uid: 'admSelfGrant',
+          email: 'self@autosubastas.es',
+          grantedBy: 'admSelfGrant',
+          auditLogId: 'log_adm_self',
+          createdAt: now,
+        },
+      },
+      {
+        uid: 'admEmailMismatch',
+        email: 'real@autosubastas.es',
+        adminDoc: {
+          uid: 'admEmailMismatch',
+          email: 'other@autosubastas.es',
+          grantedBy: 'ownerAdmin',
+          auditLogId: 'log_adm_mm',
+          createdAt: now,
+        },
+      },
+      {
+        uid: 'admExtraKey',
+        email: 'extrakey@autosubastas.es',
+        adminDoc: {
+          uid: 'admExtraKey',
+          email: 'extrakey@autosubastas.es',
+          grantedBy: 'ownerAdmin',
+          auditLogId: 'log_adm_ek',
+          createdAt: now,
+          superPower: true,
+        },
+      },
+    ];
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = dbOf(ctx);
+      for (const a of badAdmins) {
+        await setDoc(doc(db, 'users', a.uid), makeUserDoc(a.uid, a.email));
+        await setDoc(doc(db, 'admins', a.uid), a.adminDoc);
+      }
+    });
+
+    for (const a of badAdmins) {
+      const badAdminDb = dbOf(authCtx(a.uid, a.email));
+      // No tiene privilegios de lectura ni Acción 1d
+      await assertFails(getDoc(doc(badAdminDb, 'users', 'seller1')));
+      await assertFails(
+        updateDoc(doc(badAdminDb, 'auctions', 'lot_active'), {
+          featured: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+
+    // Control positivo: delegado legítimo sí mantiene privilegios en Acción 1d
+    const validDelegatedDb = dbOf(authCtx('delegatedAdmin', 'mod@autosubastas.es'));
+    await assertSucceeds(
+      updateDoc(doc(validDelegatedDb, 'auctions', 'lot_active'), {
+        featured: true,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+});
+
+
+
 
 

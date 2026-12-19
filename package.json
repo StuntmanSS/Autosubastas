@@ -4,19 +4,26 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build",
+    "dev": "tsx server.ts",
+    "start": "NODE_ENV=production node dist-server/server.mjs",
+    "build:client": "vite build",
+    "build:server": "esbuild server.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=dist-server/server.mjs",
+    "build": "npm run build:client && npm run build:server",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules firestore.dev.rules",
     "deploy:rules:prod": "firebase deploy --only firestore:rules --config firebase.json --project production",
     "deploy:rules:dev": "firebase deploy --only firestore:rules --config firebase.dev.json --project development",
     "test:rules": "firebase emulators:exec --only firestore \"vitest run firestore.rules.test.ts\"",
-    "test:rules:direct": "vitest run firestore.rules.test.ts"
+    "test:rules:direct": "vitest run firestore.rules.test.ts",
+    "test:unit": "vitest run server/validators/__tests__/utf16Validators.test.ts",
+    "test:backend": "firebase emulators:exec --only firestore \"vitest run server/__tests__/\"",
+    "test:backend:direct": "vitest run server/__tests__/",
+    "test:all": "firebase emulators:exec --only firestore \"vitest run firestore.rules.test.ts server/validators/__tests__/utf16Validators.test.ts server/__tests__/\""
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24.0.0"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -26,6 +33,7 @@
     "eslint": "^10.17.0",
     "express": "^4.21.2",
     "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
